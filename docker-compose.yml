@@ -1,0 +1,28 @@
+services:
+  api:
+    build: ./realtime-back
+    env_file: ./realtime-back/.env
+    volumes:
+      - data:/data   # faces/, logs/, models/ et poids DeepFace
+    # Linux uniquement : exposer la webcam. Sous Windows/Mac, utiliser une caméra IP
+    # (CAMERA_SOURCE=rtsp://...) car Docker n'accède pas aux webcams.
+    # devices:
+    #   - /dev/video0:/dev/video0
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  web:
+    build: ./realtime-front
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  data:

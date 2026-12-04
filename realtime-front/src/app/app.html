@@ -1,0 +1,18 @@
+<header>
+  <strong>Détection temps réel</strong>
+  <nav>
+    <a routerLink="/" routerLinkActive="on" [routerLinkActiveOptions]="{ exact: true }">Direct</a>
+    <a routerLink="/galerie" routerLinkActive="on">Galerie</a>
+    <a routerLink="/logs" routerLinkActive="on">Logs</a>
+  </nav>
+</header>
+
+@if (!api.key()) {
+  <form class="card key" (ngSubmit)="api.setKey(draft)">
+    <label for="k">Clé API</label>
+    <input id="k" type="password" name="k" [(ngModel)]="draft" autocomplete="off" />
+    <button type="submit" [disabled]="!draft">Valider</button>
+  </form>
+} @else {
+  <main><router-outlet /></main>
+}

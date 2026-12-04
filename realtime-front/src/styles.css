@@ -1,0 +1,7 @@
+body { margin: 0; font-family: system-ui, sans-serif; color: #111827; background: #f3f4f6; }
+.card { background: #fff; border-radius: 8px; padding: 1rem; box-shadow: 0 1px 3px rgb(0 0 0 / .1); }
+button { cursor: pointer; padding: .4rem .8rem; border: 0; border-radius: 4px; background: #2563eb; color: #fff; }
+button.danger { background: #dc2626; } button.warn { background: #f59e0b; color: #000; }
+button:disabled { opacity: .5; cursor: default; }
+input, select { padding: .4rem; border: 1px solid #d1d5db; border-radius: 4px; }
+.err { color: #b91c1c; }

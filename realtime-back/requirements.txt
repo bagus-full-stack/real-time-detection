@@ -1,0 +1,13 @@
+# ── Détection ─────────────────────────────────
+ultralytics>=8.3
+opencv-python-headless>=4.9
+numpy>=1.26,<2.3
+deepface>=0.0.93
+tf-keras>=2.16
+
+# ── API (versions identiques à FasoConnect) ───
+fastapi==0.162.5
+uvicorn==0.54.0
+python-multipart==0.0.32
+pydantic==2.14.3
+slowapi==0.1.10
