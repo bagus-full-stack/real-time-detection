@@ -24,7 +24,13 @@ const PAGE = 25;
       <button (click)="go(PAGE)" [disabled]="offset() + PAGE >= total()">Suivant</button>
     </p>
   `,
-  styles: `table { width: 100%; border-collapse: collapse; } td, th { padding: .4rem; text-align: left; }`,
+  styles: `
+    table { width: 100%; border-collapse: collapse; }
+    th { color: var(--muted); font-size: .75rem; text-transform: uppercase; letter-spacing: .06em; }
+    td, th { padding: .65rem .5rem; text-align: left; border-bottom: 1px solid var(--border); }
+    tbody tr:hover { background: rgb(255 255 255 / .04); }
+    p { display: flex; gap: .5rem; }
+  `,
 })
 export class Logs implements OnInit {
   private api = inject(ApiService);

@@ -17,6 +17,5 @@ class _Any(types.ModuleType):
 for m in ("cv2", "ultralytics", "deepface"):
     sys.modules[m] = _Any(m)
 sys.modules["cv2"].imwrite = lambda path, img: open(path, "wb").close() or True
-sys.modules["cv2"].CAP_DSHOW = sys.modules["cv2"].CAP_ANY = 0
 sys.modules["deepface"].DeepFace = object
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

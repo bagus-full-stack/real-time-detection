@@ -1,6 +1,16 @@
-header { display: flex; gap: 2rem; align-items: center; padding: .75rem 1.5rem; background: #111827; color: #fff; }
-nav { display: flex; gap: 1rem; }
-nav a { color: #9ca3af; text-decoration: none; padding: .25rem .5rem; border-radius: 4px; }
-nav a.on { color: #fff; background: #374151; }
-main { padding: 1.5rem; max-width: 1200px; margin: 0 auto; }
-.key { max-width: 360px; margin: 3rem auto; display: grid; gap: .75rem; }
+header {
+  position: sticky; top: 0; z-index: 10; display: flex; gap: 2rem; align-items: center; padding: .8rem 1.5rem;
+  background: rgb(7 8 13 / .6); backdrop-filter: blur(20px); border-bottom: 1px solid var(--border);
+}
+strong {
+  font-size: 1.05rem; letter-spacing: -.01em;
+  background: linear-gradient(135deg, var(--accent), var(--accent2)); -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+nav { display: flex; gap: .3rem; padding: .25rem; border-radius: 12px; background: var(--surface); border: 1px solid var(--border); }
+nav a { color: var(--muted); text-decoration: none; padding: .35rem .9rem; border-radius: 9px; transition: color .15s, background .15s; }
+nav a:hover { color: var(--text); }
+nav a.on { color: #fff; background: rgb(124 92 255 / .35); }
+main { padding: 1.75rem 1.5rem; max-width: 1280px; margin: 0 auto; animation: in .35s ease; }
+.key { max-width: 380px; margin: 6rem auto; display: grid; gap: .9rem; }
+.key label { display: block; font-weight: 600; }
+@keyframes in { from { opacity: 0; transform: translateY(8px); } }

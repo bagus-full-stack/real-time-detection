@@ -5,7 +5,6 @@ import glob
 import logging
 import os
 import shutil
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +13,7 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
 
 import cv2
+import numpy as np
 from ultralytics import YOLO
 
 from core.faces import clean_name
@@ -29,7 +29,6 @@ log = logging.getLogger("detector")
 RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "30"))  # RGPD
 CSV_MAX_BYTES = 1_000_000
 FACE_DISTANCE_THRESHOLD = float(os.getenv("FACE_DISTANCE_THRESHOLD", "0.30"))
-MAX_FPS = 30
 MODELS = ("yolo11n.pt", "yolo11n-pose.pt")
 CSV_HEADER = ["Date", "Heure", "Nom", "Details", "Image_Preuve"]
 EMOTION_FR = {
@@ -38,17 +37,8 @@ EMOTION_FR = {
 }
 
 
-def open_camera(source: str):
-    """Index (webcam) ou URL (RTSP/HTTP). DirectShow seulement sous Windows."""
-    if source.isdigit():
-        backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
-        return cv2.VideoCapture(int(source), backend)
-    return cv2.VideoCapture(source)
-
-
 class Detector:
-    def __init__(self, data_dir: str, camera_source: str = "0"):
-        self.camera_source = camera_source
+    def __init__(self, data_dir: str):
         self.model_folder = os.path.join(data_dir, "models")
         self.faces_folder = os.path.join(data_dir, "faces")
         self.logs_folder = os.path.join(data_dir, "logs")
@@ -65,13 +55,11 @@ class Detector:
         self.enable_tracking = True
         self.enable_face_rec = False
         self.enable_analysis = False  # minimisation des données : âge/émotion sur demande
-        self.use_hd = False
         self.current_model_name = MODELS[0]
         self.log_cooldown = 30
 
         self.model = None
         self.model_needs_reload = False
-        self.resolution_needs_update = False
         self.pending_capture_name = None
 
         # État partagé (protégé par self.lock)
@@ -82,12 +70,9 @@ class Detector:
         self.stats = {}
         self.message = ""
 
-        self._thread = None
-        self._run_flag = False
+        self._active = False
         self.executor = None
-        self._frame_cond = threading.Condition()
-        self._jpeg = None
-        self._frame_id = 0
+        self._proc_lock = threading.Lock()  # une image à la fois (tracking = état partagé)
 
         self.purge_old_logs()
 
@@ -95,26 +80,24 @@ class Detector:
 
     @property
     def running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        return self._active
 
     def start(self):
-        if self.running:
+        if self._active:
             return
-        self._run_flag = True
+        try:
+            self.model = self.load_model(self.current_model_name)
+        except Exception as e:
+            return self._fail(f"Modèle introuvable : {e}")
         self.executor = ThreadPoolExecutor(max_workers=1)
-        self._thread = threading.Thread(target=self._run, name="detector", daemon=True)
-        self._thread.start()
+        with self.lock:
+            self.message = "Système actif"
+        self._active = True
 
     def stop(self):
-        self._run_flag = False
-        if self._thread is not None:
-            self._thread.join(5)
-            if self._thread.is_alive():
-                log.error("Thread caméra non arrêté après 5 s")
+        self._active = False
         if self.executor:
             self.executor.shutdown(wait=False, cancel_futures=True)
-        with self._frame_cond:
-            self._frame_cond.notify_all()
         self.reset_memory()
 
     def status(self) -> dict:
@@ -126,27 +109,14 @@ class Detector:
                 "people": dict(self.known_names),
                 "settings": {
                     "tracking": self.enable_tracking, "face_rec": self.enable_face_rec,
-                    "hd": self.use_hd, "model": self.current_model_name,
+                    "model": self.current_model_name,
                     "deepface": DEEPFACE_AVAILABLE,
                 },
             }
 
-    def frames(self):
-        """Générateur bloquant de JPEG (pour MJPEG)."""
-        last = 0
-        while True:
-            with self._frame_cond:
-                self._frame_cond.wait_for(lambda: self._frame_id != last or not self._run_flag, timeout=2)
-                if not self._run_flag:
-                    return
-                if self._frame_id == last:
-                    continue
-                last, jpeg = self._frame_id, self._jpeg
-            yield jpeg
-
     # ── Réglages ──────────────────────────────────────────────────────
 
-    def update_settings(self, tracking=None, face_rec=None, hd=None, model=None):
+    def update_settings(self, tracking=None, face_rec=None, model=None):
         if tracking is not None:
             self.enable_tracking = tracking
             if not tracking:
@@ -157,8 +127,6 @@ class Detector:
             if self.enable_face_rec:
                 self.enable_tracking = True
                 self.reset_memory()
-        if hd is not None and hd != self.use_hd:
-            self.use_hd, self.resolution_needs_update = hd, True
         if model is not None and model in MODELS and model != self.current_model_name:
             self.current_model_name, self.model_needs_reload = model, True
 
@@ -201,7 +169,7 @@ class Detector:
         except OSError as e:
             log.warning("Rotation CSV impossible: %s", e)
 
-    # ── Boucle caméra ─────────────────────────────────────────────────
+    # ── Traitement des images ─────────────────────────────────────────────────
 
     def load_model(self, filename):
         path = os.path.join(self.model_folder, filename)
@@ -217,51 +185,21 @@ class Detector:
         with self.lock:
             self.message = "❌ " + msg
 
-    def _run(self):
-        try:
-            self.model = self.load_model(self.current_model_name)
-        except Exception as e:
-            return self._fail(f"Modèle introuvable : {e}")
-        cap = open_camera(self.camera_source)
-        if not cap.isOpened():
-            return self._fail("Caméra introuvable ou occupée")
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-        with self.lock:
-            self.message = "Système actif"
-        interval, failures = 1.0 / MAX_FPS, 0
-        try:
-            while self._run_flag:
-                t0 = time.time()
-                if self.resolution_needs_update:
-                    w, h = (1280, 720) if self.use_hd else (640, 480)
-                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
-                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-                    self.resolution_needs_update = False
-                if self.model_needs_reload:
-                    self.model = self.load_model(self.current_model_name)
-                    self.reset_memory()
-                    self.model_needs_reload = False
-
-                ret, frame = cap.read()
-                if not ret:
-                    failures += 1
-                    if failures >= 30:
-                        self._fail("Flux caméra perdu")
-                        break
-                    time.sleep(0.05)
-                    continue
-                failures = 0
-                self._process(frame)
-                time.sleep(max(0.0, interval - (time.time() - t0)))
-        except Exception as e:  # ne jamais mourir en silence
-            log.exception("Boucle caméra interrompue")
-            self._fail(f"Erreur interne : {e}")
-        finally:
-            cap.release()
-            self._run_flag = False
-            with self._frame_cond:
-                self._frame_cond.notify_all()
+    def process_frame(self, data: bytes) -> bytes:
+        """JPEG du navigateur -> JPEG annoté. ValueError si l'image est illisible."""
+        frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            raise ValueError("Image illisible")
+        with self._proc_lock:
+            if self.model_needs_reload:
+                self.model = self.load_model(self.current_model_name)
+                self.reset_memory()
+                self.model_needs_reload = False
+            annotated = self._process(frame)
+        ok, buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if not ok:
+            raise ValueError("Encodage impossible")
+        return buf.tobytes()
 
     def _process(self, frame):
         if self.enable_tracking:
@@ -317,11 +255,7 @@ class Detector:
 
         with self.lock:
             self.stats = stats
-        ok, buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        if ok:
-            with self._frame_cond:
-                self._jpeg, self._frame_id = buf.tobytes(), self._frame_id + 1
-                self._frame_cond.notify_all()
+        return annotated
 
     # ── Reconnaissance, logs, galerie ─────────────────────────────────
 

@@ -31,10 +31,11 @@ def test_auth_required(client):
     assert client.get("/status", headers=H).status_code == 200
 
 
-def test_stream_accepts_query_key_only_there(client):
-    assert client.get("/stream").status_code == 403
-    assert client.get("/stream?key=secret").status_code == 409  # authentifié, caméra arrêtée
-    assert client.get("/status?key=secret").status_code == 403
+def test_frame_needs_auth_and_running_session(client):
+    assert client.post("/frame", content=b"x").status_code == 403
+    assert client.post("/frame", content=b"x", headers=H).status_code == 409  # session arrêtée
+    client.det._active = True
+    assert client.post("/frame", content=b"x" * 2_000_001, headers=H).status_code == 413
 
 
 def test_start_requires_consent(client):
@@ -44,8 +45,8 @@ def test_start_requires_consent(client):
 
 def test_settings_validation(client):
     assert client.put("/settings", json={"model": "evil.pt"}, headers=H).status_code == 422
-    r = client.put("/settings", json={"hd": True, "model": "yolo11n-pose.pt"}, headers=H)
-    assert r.json()["settings"]["hd"] is True and r.json()["settings"]["model"] == "yolo11n-pose.pt"
+    r = client.put("/settings", json={"model": "yolo11n-pose.pt"}, headers=H)
+    assert r.json()["settings"]["model"] == "yolo11n-pose.pt"
 
 
 def test_faces_crud_and_traversal(client):

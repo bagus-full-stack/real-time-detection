@@ -21,9 +21,11 @@ import { ApiService } from '../api.service';
     </div>
   `,
   styles: `
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 1rem; }
-    .card { display: grid; gap: .5rem; text-align: center; }
-    img { width: 100%; height: 150px; object-fit: contain; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 1.1rem; }
+    .card { display: grid; gap: .6rem; text-align: center; transition: transform .2s, border-color .2s; }
+    .card:hover { transform: translateY(-4px); border-color: var(--accent); }
+    img { width: 100%; height: 170px; object-fit: cover; border-radius: 10px; }
+    .card div { display: flex; gap: .4rem; justify-content: center; }
   `,
 })
 export class Faces implements OnInit {

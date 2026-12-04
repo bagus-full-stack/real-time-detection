@@ -8,7 +8,7 @@ export interface Status {
   message: string;
   stats: Record<string, number>;
   people: Record<string, string>;
-  settings: { tracking: boolean; face_rec: boolean; hd: boolean; model: string; deepface: boolean };
+  settings: { tracking: boolean; face_rec: boolean; model: string; deepface: boolean };
   retention_days: number;
   models: string[];
 }
@@ -26,12 +26,12 @@ export class ApiService {
   key = signal(localStorage.getItem(KEY) ?? '');
 
   setKey(k: string) { localStorage.setItem(KEY, k); this.key.set(k); }
-  streamUrl() { return `/api/stream?key=${encodeURIComponent(this.key())}&t=${Date.now()}`; }
+  frame(jpeg: Blob) { return this.http.post('/api/frame', jpeg, { responseType: 'blob' }); }
 
   status() { return this.http.get<Status>('/api/status'); }
   start(consent: boolean) { return this.http.post<Status>('/api/camera/start', { consent }); }
   stop() { return this.http.post<Status>('/api/camera/stop', {}); }
-  settings(s: Partial<{ tracking: boolean; face_rec: boolean; hd: boolean; model: string }>) {
+  settings(s: Partial<{ tracking: boolean; face_rec: boolean; model: string }>) {
     return this.http.put<Status>('/api/settings', s);
   }
   faces() { return this.http.get<string[]>('/api/faces'); }

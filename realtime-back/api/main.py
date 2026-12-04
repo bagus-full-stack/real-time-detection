@@ -6,15 +6,16 @@ import re
 from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
-from api.deps import ALLOWED_ORIGINS, check_config, limiter, verify_api_key, verify_stream_key
+from api.deps import ALLOWED_ORIGINS, check_config, limiter, verify_api_key
 from core import faces
 from core.detector import MODELS, RETENTION_DAYS, Detector
 
@@ -22,7 +23,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger(__name__)
 
 DATA_DIR = os.getenv("DATA_DIR", "./data")
-CAMERA_SOURCE = os.getenv("CAMERA_SOURCE", "0")
 
 _detector: Optional[Detector] = None
 
@@ -30,7 +30,7 @@ _detector: Optional[Detector] = None
 def get_detector() -> Detector:
     global _detector
     if _detector is None:
-        _detector = Detector(DATA_DIR, CAMERA_SOURCE)
+        _detector = Detector(DATA_DIR)
     return _detector
 
 
@@ -60,7 +60,6 @@ class StartRequest(BaseModel):
 class SettingsUpdate(BaseModel):
     tracking: Optional[bool] = None
     face_rec: Optional[bool] = None
-    hd: Optional[bool] = None
     model: Optional[Literal["yolo11n.pt", "yolo11n-pose.pt"]] = None
 
 
@@ -100,16 +99,22 @@ def update_settings(body: SettingsUpdate, det: Detector = Depends(get_detector))
     return det.status()
 
 
-@app.get("/stream", dependencies=[Depends(verify_stream_key)])
-def stream(det: Detector = Depends(get_detector)):
+MAX_FRAME_BYTES = 2_000_000
+
+
+@app.post("/frame", dependencies=auth)
+async def frame(request: Request, det: Detector = Depends(get_detector)):
+    """Image JPEG du navigateur -> même image annotée."""
     if not det.running:
         raise HTTPException(409, "Caméra arrêtée.")
-
-    def gen():
-        for jpeg in det.frames():
-            yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
-
-    return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame")
+    data = await request.body()
+    if len(data) > MAX_FRAME_BYTES:
+        raise HTTPException(413, "Image trop volumineuse.")
+    try:
+        out = await run_in_threadpool(det.process_frame, data)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    return Response(out, media_type="image/jpeg")
 
 
 # ── Galerie ───────────────────────────────────────────────────────────

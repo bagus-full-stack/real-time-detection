@@ -3,7 +3,7 @@ import logging
 import os
 import secrets
 
-from fastapi import HTTPException, Request, Security
+from fastapi import HTTPException, Security
 from fastapi.security.api_key import APIKeyHeader
 from slowapi import Limiter
 from slowapi.util import get_remote_address
@@ -45,11 +45,6 @@ api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 async def verify_api_key(key: str = Security(api_key_header)):
     return _check(key)
-
-
-async def verify_stream_key(request: Request, key: str = Security(api_key_header)):
-    """/stream seulement : une balise <img> ne peut pas envoyer de header, on accepte ?key=."""
-    return _check(key or request.query_params.get("key"))
 
 
 limiter = Limiter(key_func=get_remote_address, default_limits=["300/minute"])

@@ -2,12 +2,10 @@ services:
   api:
     build: ./realtime-back
     env_file: ./realtime-back/.env
+    ports:
+      - "127.0.0.1:8000:8000"   # pour ng serve (proxy.conf.json)
     volumes:
       - data:/data   # faces/, logs/, models/ et poids DeepFace
-    # Linux uniquement : exposer la webcam. Sous Windows/Mac, utiliser une caméra IP
-    # (CAMERA_SOURCE=rtsp://...) car Docker n'accède pas aux webcams.
-    # devices:
-    #   - /dev/video0:/dev/video0
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
