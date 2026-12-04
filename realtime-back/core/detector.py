@@ -2,11 +2,18 @@
 import csv
 import datetime
 import glob
+import io
+import json
 import logging
 import os
 import shutil
+import sqlite3
+import re
 import threading
 import time
+import urllib.request
+import zipfile
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
@@ -16,7 +23,10 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-from core.faces import clean_name
+from core import faces
+from core.db import FIELDS, get_db
+from core.faces import clean_name, next_photo_path, person_of
+from core.stats import NOT_PEOPLE, SPOOF_EVENT, ZONE_EVENT
 
 try:
     from deepface import DeepFace
@@ -26,15 +36,24 @@ except ImportError:
 
 log = logging.getLogger("detector")
 
-RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "30"))  # RGPD
-CSV_MAX_BYTES = 1_000_000
+DEFAULT_RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "30"))  # RGPD ; réglable ensuite depuis l'interface
+ALERT_WEBHOOK_URL = os.getenv("ALERT_WEBHOOK_URL", "")  # Slack/Discord/n8n... (POST JSON)
+ALERT_ON_KNOWN = os.getenv("ALERT_ON_KNOWN") == "1"  # sinon : seulement "Inconnu" et les entrées de zone
+FACE_MODELS = ("Facenet512", "ArcFace", "Facenet")
+VOTE_WINDOW, VOTES_NEEDED = 5, 3  # un nom n'est affiché qu'après 3 reconnaissances dont la majorité concorde
+VOTE_INTERVAL = 1.0  # s entre deux analyses d'une personne pas encore confirmée
+RECHECK_SECONDS = 10.0  # s entre deux re-vérifications d'une personne confirmée
+MIN_FACE_PX = 60  # enregistrement : visage plus petit refusé
+MIN_SHARPNESS = float(os.getenv("MIN_SHARPNESS", "40"))  # variance du Laplacien ; en dessous : image floue (à calibrer)
+UNKNOWN_MAX, UNKNOWN_TTL_DAYS = 30, 3  # inconnus gardés (opt-in) : nombre et durée maximums
+UNKNOWN_RE = re.compile(r"\d{10,}\.jpg")
+STREAM_FPS = 5  # caméras IP : images analysées par seconde
 FACE_DISTANCE_THRESHOLD = float(os.getenv("FACE_DISTANCE_THRESHOLD", "0.30"))
-MODELS = ("yolo11n.pt", "yolo11n-pose.pt")
-CSV_HEADER = ["Date", "Heure", "Nom", "Details", "Image_Preuve"]
-EMOTION_FR = {
-    "angry": "Colère", "disgust": "Dégoût", "fear": "Peur", "happy": "Joyeux",
-    "sad": "Triste", "surprise": "Surpris", "neutral": "Neutre",
-}
+CAPTURE_TIMEOUT = 30  # s : au-delà, "Ajouter l'inconnu" est annulé
+MODELS = ("yolo26n.pt", "yolo26n-pose.pt")
+LOST_AFTER_FAILS = 30  # lectures ratées de suite avant de déclarer le flux perdu
+RECONNECT_DELAY = 5.0  # s entre deux tentatives de reconnexion d'une caméra IP
+TRACK_TTL = 600.0  # s : un identifiant de suivi non revu depuis ce délai est oublié
 
 
 class Detector:
@@ -45,26 +64,28 @@ class Detector:
         self.logs_img_folder = os.path.join(self.logs_folder, "captures")
         for folder in (self.model_folder, self.faces_folder, self.logs_img_folder):
             os.makedirs(folder, exist_ok=True)
-        self.csv_file = os.path.join(self.logs_folder, "historique.csv")
-        if not os.path.exists(self.csv_file):
-            with open(self.csv_file, "w", newline="", encoding="utf-8") as f:
-                csv.writer(f).writerow(CSV_HEADER)
+        self.db = get_db(data_dir)  # historique + réglages, partagés par tous les détecteurs
 
         # Réglages (modifiables à chaud)
         self.conf_threshold = 0.5
         self.enable_tracking = True
         self.enable_face_rec = False
-        self.enable_analysis = False  # minimisation des données : âge/émotion sur demande
         self.current_model_name = MODELS[0]
         self.log_cooldown = 30
+        self.reload_shared()
+        self.unknown_folder = os.path.join(data_dir, "unknown")
+        self.zone = None  # (x1, y1, x2, y2) en fractions 0..1 de l'image
+        self.zone_inside, self.zone_entries = set(), 0
 
         self.model = None
         self.model_needs_reload = False
         self.pending_capture_name = None
+        self.pending_capture_until = 0.0
 
         # État partagé (protégé par self.lock)
         self.lock = threading.RLock()
-        self.known_names, self.known_details, self.last_logged = {}, {}, {}
+        self.known_names, self.last_logged = {}, {}
+        self.votes, self.scores, self.last_check, self.unknown_saved = {}, {}, {}, set()  # vote par personne suivie
         self.pending_ids = set()
         self.generation = 0  # incrémenté par reset_memory : invalide les résultats en vol
         self.stats = {}
@@ -73,8 +94,34 @@ class Detector:
         self._active = False
         self.executor = None
         self._proc_lock = threading.Lock()  # une image à la fois (tracking = état partagé)
+        self._thread = None
+        self._start_lock = threading.Lock()  # deux /camera/start simultanés ne démarrent qu'une session
+        self._stop_evt = threading.Event()  # un par session : une boucle caméra IP périmée ne touche pas la suivante
+        self.latest_jpeg = None  # caméra IP : dernière image annotée
+        self._last_purge = time.time()
 
         self.purge_old_logs()
+
+    def reload_shared(self):
+        """Réglages communs à tous les détecteurs, relus depuis settings.json."""
+        saved = self.db.all_settings()
+        self.retention_days = int(saved.get("retention_days", DEFAULT_RETENTION_DAYS))
+        self.blur_captures = bool(saved.get("blur_captures", False))
+        model = saved.get("face_model") if saved.get("face_model") in FACE_MODELS else FACE_MODELS[0]
+        changed = (model, saved.get("face_threshold")) != (getattr(self, "face_model", model), getattr(self, "face_threshold", saved.get("face_threshold")))
+        self.face_model = model
+        self.face_threshold = saved.get("face_threshold")  # None = seuil par défaut du modèle
+        self.anti_spoofing = bool(saved.get("anti_spoofing", False))
+        self.keep_unknowns = bool(saved.get("keep_unknowns", False))  # opt-in : conserve des visages non consentis
+        self.watchlist = {n.lower() for n in saved.get("watchlist", [])}  # arrivée de ces personnes = alerte
+        if changed and hasattr(self, "lock"):
+            self.reset_memory()  # les noms déjà confirmés l'étaient avec l'ancien modèle/seuil
+
+    def _save_settings(self):
+        self.db.save_settings({"retention_days": self.retention_days, "blur_captures": self.blur_captures,
+                               "face_model": self.face_model, "face_threshold": self.face_threshold,
+                               "anti_spoofing": self.anti_spoofing, "keep_unknowns": self.keep_unknowns,
+                               "watchlist": sorted(self.watchlist)})
 
     # ── Cycle de vie ──────────────────────────────────────────────────
 
@@ -82,23 +129,84 @@ class Detector:
     def running(self) -> bool:
         return self._active
 
-    def start(self):
-        if self._active:
-            return
-        try:
-            self.model = self.load_model(self.current_model_name)
-        except Exception as e:
-            return self._fail(f"Modèle introuvable : {e}")
-        self.executor = ThreadPoolExecutor(max_workers=1)
-        with self.lock:
-            self.message = "Système actif"
-        self._active = True
+    def start(self, url=None):
+        """url = flux d'une caméra IP (RTSP/HTTP) lu côté serveur ; sinon les images viennent du navigateur."""
+        with self._start_lock:
+            if self._active:
+                return
+            try:
+                self.model = self.load_model(self.current_model_name)
+            except Exception as e:
+                return self._fail(f"Modèle introuvable : {e}")
+            self.model_needs_reload = False  # le modèle courant vient d'être chargé
+            self.executor = ThreadPoolExecutor(max_workers=1)
+            self._stop_evt = threading.Event()
+            with self.lock:
+                self.message = "Système actif"
+            self._active = True
+            if url:
+                self._thread = threading.Thread(target=self._stream_loop, args=(url, self._stop_evt), name="ipcam", daemon=True)
+                self._thread.start()
 
     def stop(self):
         self._active = False
+        self._stop_evt.set()
+        self.pending_capture_name = None
         if self.executor:
             self.executor.shutdown(wait=False, cancel_futures=True)
+        with self._proc_lock:
+            self.model = None  # libère la mémoire quand personne n'utilise le détecteur
+            self.zone_inside, self.zone_entries, self.latest_jpeg = set(), 0, None
         self.reset_memory()
+
+    def _stream_loop(self, url, stop):
+        """Lit le flux tant que la session vit ; si le flux tombe, retente toutes les RECONNECT_DELAY s."""
+        connected = False
+        try:
+            while not stop.is_set():
+                cap = cv2.VideoCapture(url)
+                cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000)  # sans cela, read() peut bloquer à jamais sur un flux mort
+                try:
+                    if not cap.isOpened():
+                        if not connected:  # premier essai : l'utilisateur doit savoir tout de suite
+                            return self._fail("Caméra IP injoignable")
+                    else:
+                        connected = True
+                        if not self._read_frames(cap, stop):
+                            return  # arrêt en cours
+                        self._fail("Flux caméra perdu, reconnexion…")
+                finally:
+                    cap.release()
+                stop.wait(RECONNECT_DELAY)
+        except Exception as e:  # ne jamais mourir en silence
+            log.exception("Boucle caméra IP interrompue")
+            self._fail(f"Erreur interne : {e}")
+        finally:
+            if self._stop_evt is stop:  # pas une session plus récente
+                self.stop()
+
+    def _read_frames(self, cap, stop) -> bool:
+        """True si le flux a été perdu (LOST_AFTER_FAILS lectures ratées de suite), False si la session s'arrête."""
+        failures = 0
+        while not stop.is_set():
+            t0 = time.time()
+            ok, frame = cap.read()
+            if not ok:
+                failures += 1
+                if failures >= LOST_AFTER_FAILS:
+                    return True
+                time.sleep(0.1)
+                continue
+            failures = 0
+            try:
+                self.latest_jpeg = self.process_image(frame)
+            except ValueError:  # arrêt en cours : plus de modèle
+                return False
+            with self.lock:
+                if self.message.startswith("❌"):  # flux revenu
+                    self.message = "Système actif"
+            time.sleep(max(0.0, 1.0 / STREAM_FPS - (time.time() - t0)))
+        return False
 
     def status(self) -> dict:
         with self.lock:
@@ -109,14 +217,19 @@ class Detector:
                 "people": dict(self.known_names),
                 "settings": {
                     "tracking": self.enable_tracking, "face_rec": self.enable_face_rec,
-                    "model": self.current_model_name,
+                    "model": self.current_model_name, "blur_captures": self.blur_captures,
+                    "zone": list(self.zone) if self.zone else None,
+                    "face_model": self.face_model, "face_models": list(FACE_MODELS),
+                    "face_threshold": round(self.effective_threshold(), 2),
+                    "anti_spoofing": self.anti_spoofing, "keep_unknowns": self.keep_unknowns,
                     "deepface": DEEPFACE_AVAILABLE,
                 },
             }
 
     # ── Réglages ──────────────────────────────────────────────────────
 
-    def update_settings(self, tracking=None, face_rec=None, model=None):
+    def update_settings(self, tracking=None, face_rec=None, model=None, blur_captures=None, face_model=None,
+                        face_threshold=None, anti_spoofing=None, keep_unknowns=None):
         if tracking is not None:
             self.enable_tracking = tracking
             if not tracking:
@@ -129,9 +242,42 @@ class Detector:
                 self.reset_memory()
         if model is not None and model in MODELS and model != self.current_model_name:
             self.current_model_name, self.model_needs_reload = model, True
+        changed = False
+        if blur_captures is not None and blur_captures != self.blur_captures:
+            self.blur_captures, changed = blur_captures, True
+        if face_model in FACE_MODELS and face_model != self.face_model:
+            self.face_model, self.face_threshold, changed = face_model, None, True  # le seuil dépend du modèle
+            self.reload_faces()
+        if face_threshold is not None and face_threshold != self.face_threshold:
+            self.face_threshold, changed = face_threshold, True
+            self.reset_memory()
+        if anti_spoofing is not None and anti_spoofing != self.anti_spoofing:
+            self.anti_spoofing, changed = anti_spoofing, True
+        if keep_unknowns is not None and keep_unknowns != self.keep_unknowns:
+            self.keep_unknowns, changed = keep_unknowns, True
+        if changed:
+            self._save_settings()
+
+    def effective_threshold(self) -> float:
+        if self.face_threshold is not None:
+            return self.face_threshold
+        if self.face_model == FACE_MODELS[0]:
+            return FACE_DISTANCE_THRESHOLD
+        from deepface.modules import verification  # seuils recommandés par DeepFace pour les autres modèles
+        return verification.find_threshold(self.face_model, "cosine")
+
+    def set_zone(self, zone):
+        with self._proc_lock:
+            self.zone = tuple(zone) if zone else None
+            self.zone_inside, self.zone_entries = set(), 0
+
+    def set_retention(self, days: int):
+        self.retention_days = days
+        self._save_settings()
+        self.purge_old_logs()
 
     def request_capture(self, name: str):
-        self.pending_capture_name = name
+        self.pending_capture_name, self.pending_capture_until = name, time.time() + CAPTURE_TIMEOUT
 
     def reload_faces(self):
         """À appeler après modification de la galerie."""
@@ -143,42 +289,48 @@ class Detector:
             self.generation += 1
             self.pending_ids.clear()
             self.known_names.clear()
-            self.known_details.clear()
             self.last_logged.clear()
+            self.votes.clear()
+            self.scores.clear()
+            self.last_check.clear()
+            self.unknown_saved.clear()
 
     # ── Rétention ─────────────────────────────────────────────────────
 
     def purge_old_logs(self):
-        """Supprime captures/CSV archivés trop vieux, archive le CSV trop gros."""
-        limit = time.time() - RETENTION_DAYS * 86400
-        # Uniquement nos propres fichiers : captures horodatées + CSV archivés
-        targets = (glob.glob(os.path.join(self.logs_img_folder, "[0-9]" * 8 + "_" + "[0-9]" * 6 + "_*.jpg"))
-                   + glob.glob(os.path.join(self.logs_folder, "historique_*.csv")))
+        """Supprime les lignes d'historique et les captures plus vieilles que la rétention."""
+        limit = time.time() - self.retention_days * 86400
+        self.db.purge_before(datetime.date.fromtimestamp(limit).isoformat())
+        # Uniquement nos propres fichiers : captures horodatées
+        targets = glob.glob(os.path.join(self.logs_img_folder, "[0-9]" * 8 + "_" + "[0-9]" * 6 + "_*.jpg"))
+        unk_limit = time.time() - UNKNOWN_TTL_DAYS * 86400
+        for path in glob.glob(os.path.join(self.unknown_folder, "*.jpg")):
+            try:
+                if os.path.getmtime(path) < unk_limit:
+                    os.remove(path)
+            except OSError as e:
+                log.warning("Purge impossible %s: %s", path, e)
         for path in targets:
             try:
                 if os.path.getmtime(path) < limit:
                     os.remove(path)
             except OSError as e:
                 log.warning("Purge impossible %s: %s", path, e)
-        try:
-            if os.path.getsize(self.csv_file) > CSV_MAX_BYTES:
-                stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                shutil.move(self.csv_file, os.path.join(self.logs_folder, f"historique_{stamp}.csv"))
-                with open(self.csv_file, "w", newline="", encoding="utf-8") as f:
-                    csv.writer(f).writerow(CSV_HEADER)
-        except OSError as e:
-            log.warning("Rotation CSV impossible: %s", e)
+
+    def prune_tracks(self):
+        """Les identifiants de suivi ne font qu'augmenter : sur une caméra 24h/24, on oublie les anciens."""
+        cutoff = time.time() - TRACK_TTL
+        with self.lock:
+            for tid in [t for t, seen in self.last_check.items() if seen < cutoff]:
+                for per_track in (self.last_check, self.votes, self.scores, self.known_names):
+                    per_track.pop(tid, None)
+                self.unknown_saved.discard(tid)
 
     # ── Traitement des images ─────────────────────────────────────────────────
 
     def load_model(self, filename):
-        path = os.path.join(self.model_folder, filename)
-        target = path if os.path.exists(path) else filename
-        try:
-            return YOLO(target)
-        except Exception as e:
-            log.error("Erreur chargement modèle : %s", e)
-            return YOLO(filename)
+        # ultralytics télécharge le fichier à ce chemin s'il manque : il reste dans le volume
+        return YOLO(os.path.join(self.model_folder, filename))
 
     def _fail(self, msg):
         log.error(msg)
@@ -190,11 +342,20 @@ class Detector:
         frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
         if frame is None:
             raise ValueError("Image illisible")
+        return self.process_image(frame)
+
+    def process_image(self, frame) -> bytes:
         with self._proc_lock:
+            if self.model is None:
+                raise ValueError("Caméra arrêtée")
             if self.model_needs_reload:
                 self.model = self.load_model(self.current_model_name)
                 self.reset_memory()
                 self.model_needs_reload = False
+            if time.time() - self._last_purge > 3600:  # serveur long-vivant : purge RGPD régulière
+                self._last_purge = time.time()
+                self.purge_old_logs()
+                self.prune_tracks()
             annotated = self._process(frame)
         ok, buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
         if not ok:
@@ -209,6 +370,8 @@ class Detector:
         result = results[0]
         annotated = result.plot()
 
+        if self.pending_capture_name and time.time() > self.pending_capture_until:
+            self.pending_capture_name = None
         if self.pending_capture_name and result.boxes:
             try:
                 best = max(result.boxes, key=lambda b: (b.xyxy[0][2] - b.xyxy[0][0]) * (b.xyxy[0][3] - b.xyxy[0][1]))
@@ -223,21 +386,38 @@ class Detector:
                 log.warning("Capture manuelle échouée: %s", e)
 
         stats = {}
+        zone_px, inside_now = None, set()
+        if self.zone:
+            h, w = frame.shape[:2]
+            zone_px = (int(self.zone[0] * w), int(self.zone[1] * h), int(self.zone[2] * w), int(self.zone[3] * h))
+            cv2.rectangle(annotated, zone_px[:2], zone_px[2:], (0, 200, 255), 2)
         do_faces = self.enable_tracking and DEEPFACE_AVAILABLE and "pose" not in self.current_model_name
         if result.boxes:
             for box in result.boxes:
                 cls_name = self.model.names[int(box.cls[0])]
                 stats[cls_name] = stats.get(cls_name, 0) + 1
+                if zone_px and cls_name == "person" and box.id is not None:
+                    bx1, by1, bx2, by2 = map(int, box.xyxy[0])
+                    if zone_px[0] <= (bx1 + bx2) // 2 <= zone_px[2] and zone_px[1] <= (by1 + by2) // 2 <= zone_px[3]:
+                        tid = int(box.id[0])
+                        inside_now.add(tid)
+                        if tid not in self.zone_inside:
+                            # shortcut: un identifiant de suivi perdu puis recréé compte une entrée de plus ; OK en usage normal
+                            self.zone_entries += 1
+                            self.check_and_log(frame, box, ZONE_EVENT)
                 if not (do_faces and cls_name == "person" and box.id is not None):
                     continue
                 track_id = int(box.id[0])
+                now_t = time.time()
                 with self.lock:
-                    known = track_id in self.known_names
                     pending = track_id in self.pending_ids
-                if self.enable_face_rec and not known and not pending:
+                    wait = RECHECK_SECONDS if track_id in self.known_names else VOTE_INTERVAL
+                    due = now_t - self.last_check.get(track_id, 0) >= wait
+                if self.enable_face_rec and not pending and due:
                     crop = self.get_crop(frame, box, head_only=True).copy()
                     with self.lock:
                         self.pending_ids.add(track_id)
+                        self.last_check[track_id] = now_t
                         gen = self.generation
                     try:
                         self.executor.submit(self.process_new_face, crop, track_id, gen)
@@ -246,10 +426,14 @@ class Detector:
                             self.pending_ids.discard(track_id)
                 with self.lock:
                     name = self.known_names.get(track_id)
-                    details = self.known_details.get(track_id, "")
+                    score = self.scores.get(track_id)
                 if name is not None:
-                    self.check_and_log(frame, box, name, details)
-                    self.draw_custom_label(annotated, box, f"{name} {details}", name)
+                    pct = f"{score}%" if score is not None else ""
+                    self.check_and_log(frame, box, name, pct)  # le score va dans la colonne Details du log
+                    self.draw_custom_label(annotated, box, f"{name} {pct}".strip(), name)
+        if zone_px:
+            self.zone_inside = inside_now
+            stats["Dans la zone"], stats["Entrées zone"] = len(inside_now), self.zone_entries
         if "pose" in self.current_model_name and result.keypoints is not None:
             stats["Squelettes"] = len(result.keypoints)
 
@@ -260,45 +444,98 @@ class Detector:
     # ── Reconnaissance, logs, galerie ─────────────────────────────────
 
     def process_new_face(self, crop, track_id, gen):
-        """Exécuté dans le worker DeepFace (pas dans le thread caméra)."""
+        """Exécuté dans le worker DeepFace. Un résultat = un vote ; le nom s'affiche quand la majorité concorde."""
         try:
             if crop.size == 0:
                 return
-            found_name = "Inconnu"
+            found_name, score = "Inconnu", None
             if os.listdir(self.faces_folder):
                 try:
                     dfs = DeepFace.find(img_path=crop, db_path=self.faces_folder,
-                                        model_name="Facenet512", distance_metric="cosine",
-                                        threshold=FACE_DISTANCE_THRESHOLD,
-                                        enforce_detection=True, silent=True)
+                                        model_name=self.face_model, distance_metric="cosine",
+                                        threshold=self.effective_threshold(),
+                                        enforce_detection=True, silent=True, anti_spoofing=self.anti_spoofing)
                     if len(dfs) > 0 and not dfs[0].empty:
-                        path = dfs[0].iloc[0]["identity"]
-                        found_name = os.path.splitext(os.path.basename(path))[0].capitalize()
-                except ValueError:
-                    pass  # aucun visage détectable : reste Inconnu
+                        row = dfs[0].iloc[0]
+                        found_name = person_of(os.path.splitext(os.path.basename(row["identity"]))[0]).capitalize()
+                        score = round((1 - float(row["distance"])) * 100)  # similarité cosinus en %
+                except ValueError as e:
+                    if "spoof" in str(e).lower():
+                        found_name = SPOOF_EVENT
+                    # sinon : aucun visage détectable, reste Inconnu
                 except Exception as e:
                     log.warning("DeepFace.find: %s", e)
-            details = ""
-            if self.enable_analysis:
-                try:
-                    objs = DeepFace.analyze(img_path=crop, actions=["age", "gender", "emotion"],
-                                            enforce_detection=False, silent=True)
-                    if objs:
-                        res = objs[0]
-                        emo = EMOTION_FR.get(res["dominant_emotion"], res["dominant_emotion"])
-                        details = f"({res['age']}a, {emo})"
-                except Exception as e:
-                    log.warning("DeepFace.analyze: %s", e)
+            save_unknown = False
             with self.lock:
-                if gen == self.generation:  # sinon la base a changé pendant l'analyse
-                    self.known_names[track_id] = found_name
-                    self.known_details[track_id] = details
+                if gen != self.generation:  # sinon la base a changé pendant l'analyse
+                    return
+                votes = self.votes.setdefault(track_id, deque(maxlen=VOTE_WINDOW))
+                votes.append((found_name, score))
+                top, count = Counter(n for n, _ in votes).most_common(1)[0]
+                if len(votes) >= VOTES_NEEDED and count * 2 > len(votes):
+                    scores = [sc for n, sc in votes if n == top and sc is not None]
+                    self.known_names[track_id] = top
+                    self.scores[track_id] = round(sum(scores) / len(scores)) if scores else None
+                    if top == "Inconnu" and self.keep_unknowns and track_id not in self.unknown_saved:
+                        self.unknown_saved.add(track_id)
+                        save_unknown = True
+            if save_unknown:
+                self._save_unknown(crop)
         finally:
             with self.lock:
                 self.pending_ids.discard(track_id)
 
-    def check_and_log(self, full_frame, box, name, details):
-        """CSV + photo preuve, avec cooldown par personne."""
+    # ── Inconnus récents (opt-in) : nommer un visage sans attendre qu'il repasse devant la caméra ──
+
+    def _save_unknown(self, crop):
+        os.makedirs(self.unknown_folder, exist_ok=True)
+        cv2.imwrite(os.path.join(self.unknown_folder, f"{int(time.time() * 1000)}.jpg"), crop)
+        files = sorted(self.list_unknowns())  # le plus ancien d'abord
+        for old in files[:-UNKNOWN_MAX]:
+            os.remove(os.path.join(self.unknown_folder, old))
+
+    def list_unknowns(self) -> list[str]:
+        if not os.path.isdir(self.unknown_folder):
+            return []
+        return sorted((f for f in os.listdir(self.unknown_folder) if UNKNOWN_RE.fullmatch(f)), reverse=True)
+
+    def unknown_path(self, filename: str) -> str:
+        if not UNKNOWN_RE.fullmatch(filename):
+            raise ValueError("Nom de fichier invalide")
+        path = os.path.join(self.unknown_folder, filename)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(filename)
+        return path
+
+    def name_unknown(self, filename: str, name: str):
+        """Ajoute le visage inconnu à la galerie sous ce nom (nouvelle photo si la personne existe déjà)."""
+        path, safe = self.unknown_path(filename), clean_name(name)
+        if not safe:
+            raise ValueError("Nom invalide")
+        shutil.move(path, next_photo_path(self.faces_folder, safe))
+        self.reload_faces()
+
+    def delete_unknown(self, filename: str):
+        os.remove(self.unknown_path(filename))
+
+    # ── Liste de surveillance : alerte à l'arrivée de ces personnes ──
+
+    def set_watch(self, name: str, watch: bool):
+        faces.face_files(self.faces_folder, name)  # valide le nom, 404 si inconnu
+        (self.watchlist.add if watch else self.watchlist.discard)(name.lower())
+        self._save_settings()
+
+    def rename_person(self, old: str, new: str) -> str:
+        safe = faces.rename_face(self.faces_folder, old, new)
+        if old.lower() in self.watchlist:
+            self.watchlist.discard(old.lower())
+            self.watchlist.add(safe.lower())
+            self._save_settings()
+        self.reload_faces()
+        return safe
+
+    def check_and_log(self, full_frame, box, name, details=""):
+        """Historique + photo preuve, avec cooldown par personne."""
         now = datetime.datetime.now()
         with self.lock:
             if now.timestamp() - self.last_logged.get(name, 0) < self.log_cooldown:
@@ -307,28 +544,104 @@ class Detector:
         filename = f"{now.strftime('%Y%m%d_%H%M%S')}_{clean_name(name) or 'x'}.jpg"
         crop = self.get_crop(full_frame, box)
         if crop.size > 0:
+            if self.blur_captures:  # la tête est dans le tiers haut ; .copy() : ne pas flouter l'image en cours
+                crop = crop.copy()
+                head = crop.shape[0] // 3
+                crop[:head] = cv2.GaussianBlur(crop[:head], (51, 51), 0)
             cv2.imwrite(os.path.join(self.logs_img_folder, filename), crop)
         try:
-            with open(self.csv_file, "a", newline="", encoding="utf-8") as f:
-                csv.writer(f).writerow([now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S"), name, details, filename])
+            self.db.add_log(now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S"), name, details, filename)
             with self.lock:
                 self.message = f"📝 Log: {name} détecté et enregistré."
-        except OSError as e:
-            log.error("Erreur log CSV: %s", e)
+        except (OSError, sqlite3.Error) as e:
+            log.error("Erreur d'écriture de l'historique: %s", e)
+        if name in NOT_PEOPLE or ALERT_ON_KNOWN or name.lower() in self.watchlist:
+            self.send_alert(name, now)
+
+    @staticmethod
+    def send_alert(name, when):
+        if not ALERT_WEBHOOK_URL.startswith(("http://", "https://")):
+            return
+        text = f"{name} détecté à {when:%H:%M:%S}"
+        body = json.dumps({"event": name, "time": when.isoformat(timespec="seconds"),
+                           "text": text, "content": text}).encode()  # text = Slack, content = Discord
+
+        def post():
+            try:
+                req = urllib.request.Request(ALERT_WEBHOOK_URL, body, {"Content-Type": "application/json"})
+                urllib.request.urlopen(req, timeout=5).close()
+            except Exception as e:
+                log.warning("Alerte non envoyée: %s", e)
+        threading.Thread(target=post, daemon=True).start()
 
     def save_new_face(self, full_frame, box, name):
-        crop = self.get_crop(full_frame, box)
+        crop = self.get_crop(full_frame, box, head_only=True)  # le visage, pas la silhouette
         safe = clean_name(name)
         if crop.size == 0 or not safe:
             return False
+        problem = self._face_quality(crop)
+        if problem:  # la capture reste en attente (30 s) : une meilleure image peut suivre
+            with self.lock:
+                self.message = "⚠ " + problem
+            return False
         try:
-            if not cv2.imwrite(os.path.join(self.faces_folder, f"{safe}.jpg"), crop):
+            if not cv2.imwrite(next_photo_path(self.faces_folder, safe), crop):
                 return False
             self.force_deepface_reload()
             return True
         except Exception as e:
             log.error("save_new_face: %s", e)
             return False
+
+    # ── RGPD : export et effacement des données d'une personne ───────
+
+    def export_person(self, name) -> bytes:
+        files = faces.face_files(self.faces_folder, name)  # valide aussi le nom
+        rows = self.db.person_logs(name)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for path in files:
+                z.write(path, "photos/" + os.path.basename(path))
+            for r in rows:
+                img = os.path.join(self.logs_img_folder, os.path.basename(r[4]))
+                if os.path.isfile(img):
+                    z.write(img, "captures/" + os.path.basename(img))
+            out = io.StringIO()
+            csv.writer(out).writerows([FIELDS, *rows])
+            z.writestr("historique.csv", out.getvalue())
+        return buf.getvalue()
+
+    def erase_person(self, name):
+        """Droit à l'effacement : photos, lignes d'historique et captures de cette personne."""
+        faces.face_files(self.faces_folder, name)  # valide le nom, 404 si inconnu
+        with self._proc_lock:
+            for r in self.db.person_logs(name):
+                try:
+                    os.remove(os.path.join(self.logs_img_folder, os.path.basename(r[4])))
+                except OSError:
+                    pass
+            self.db.delete_person_logs(name)
+            faces.delete_face(self.faces_folder, name)
+        if name.lower() in self.watchlist:
+            self.watchlist.discard(name.lower())
+            self._save_settings()
+        self.reload_faces()
+
+    @staticmethod
+    def _face_quality(crop):
+        """Message d'erreur si la photo est inutilisable pour la reconnaissance, sinon None."""
+        if min(crop.shape[:2]) < MIN_FACE_PX:
+            return "Visage trop petit : rapprochez-vous."
+        if cv2.Laplacian(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var() < MIN_SHARPNESS:
+            return "Image floue : ne bougez pas."
+        if DEEPFACE_AVAILABLE:
+            try:
+                DeepFace.extract_faces(img_path=crop, enforce_detection=True)
+            except ValueError:
+                return "Aucun visage détecté : regardez la caméra."
+            except Exception as e:
+                log.warning("Contrôle visage: %s", e)
+        return None
 
     def force_deepface_reload(self):
         for pkl in glob.glob(os.path.join(self.faces_folder, "*.pkl")):
@@ -349,7 +662,7 @@ class Detector:
     @staticmethod
     def draw_custom_label(img, box, text, name):
         x1, y1, x2, y2 = map(int, box.xyxy[0])
-        color = (0, 255, 0) if name != "Inconnu" else (0, 0, 255)
+        color = (0, 0, 255) if name in ("Inconnu", SPOOF_EVENT) else (0, 255, 0)
         cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
         (w, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
         cv2.rectangle(img, (x1, y1 - 25), (x1 + w, y1), color, -1)

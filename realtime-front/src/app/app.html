@@ -4,14 +4,19 @@
     <a routerLink="/" routerLinkActive="on" [routerLinkActiveOptions]="{ exact: true }">Direct</a>
     <a routerLink="/galerie" routerLinkActive="on">Galerie</a>
     <a routerLink="/logs" routerLinkActive="on">Logs</a>
+    <a routerLink="/stats" routerLinkActive="on">Stats</a>
   </nav>
+  @if (api.key()) {
+    <button class="warn user" (click)="api.logout()">Quitter</button>
+  }
 </header>
 
 @if (!api.key()) {
-  <form class="card key" (ngSubmit)="api.setKey(draft)">
+  <form class="card key" (ngSubmit)="login()">
     <label for="k">Clé API</label>
     <input id="k" type="password" name="k" [(ngModel)]="draft" autocomplete="off" />
     <button type="submit" [disabled]="!draft">Valider</button>
+    @if (error()) { <p class="err">{{ error() }}</p> }
   </form>
 } @else {
   <main><router-outlet /></main>

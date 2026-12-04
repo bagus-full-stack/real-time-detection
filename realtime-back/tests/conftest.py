@@ -1,10 +1,11 @@
-"""Les dépendances lourdes (cv2, YOLO, DeepFace) sont simulées : les tests visent notre logique."""
+"""Dépendances lourdes (cv2, YOLO, DeepFace) : vraies si installées (image Docker), sinon simulées."""
 import os
 import sys
 import types
 
 os.environ["APP_ENV"] = "dev"
 os.environ["API_KEY"] = "secret"
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 class _Any(types.ModuleType):
@@ -14,8 +15,12 @@ class _Any(types.ModuleType):
         return type(name, (), {"__init__": lambda self, *a, **k: None})
 
 
-for m in ("cv2", "ultralytics", "deepface"):
-    sys.modules[m] = _Any(m)
-sys.modules["cv2"].imwrite = lambda path, img: open(path, "wb").close() or True
-sys.modules["deepface"].DeepFace = object
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+try:
+    import cv2, ultralytics, deepface  # noqa: E401,F401
+    REAL_LIBS = True
+except ImportError:
+    REAL_LIBS = False
+    for m in ("cv2", "ultralytics", "deepface"):
+        sys.modules[m] = _Any(m)
+    sys.modules["cv2"].imwrite = lambda path, img: open(path, "wb").close() or True
+    sys.modules["deepface"].DeepFace = object

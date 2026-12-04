@@ -1,11 +1,20 @@
+# Coolify : type "Docker Compose", variables à définir dans l'interface (API_KEY, ALLOWED_ORIGIN).
+# Domaine à assigner au service `web` (port 80). `api` n'est jamais exposée : nginx la joint en interne.
 services:
   api:
     build: ./realtime-back
-    env_file: ./realtime-back/.env
-    ports:
-      - "127.0.0.1:8000:8000"   # pour ng serve (proxy.conf.json)
+    environment:
+      API_KEY: ${API_KEY}              # longue chaîne aléatoire ; en prod l'API refuse de démarrer sans
+      APP_ENV: ${APP_ENV:-production}
+      TZ: ${TZ:-Europe/Paris}          # heures des logs, des stats et de la rétention
+      ALLOWED_ORIGIN: ${ALLOWED_ORIGIN:-http://localhost:8080}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      MAX_ACTIVE_SESSIONS: ${MAX_ACTIVE_SESSIONS:-3}   # un modèle YOLO en mémoire par caméra active
+      CAMERAS: ${CAMERAS:-}            # optionnel : "entree=rtsp://user:mdp@ip/flux,garage=..."
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}   # optionnel : Slack/Discord/n8n
+      ALERT_ON_KNOWN: ${ALERT_ON_KNOWN:-0}        # 1 = alerter aussi pour les personnes connues
     volumes:
-      - data:/data   # faces/, logs/, models/ et poids DeepFace
+      - data:/data   # faces/, logs/, models/ et poids DeepFace (à sauvegarder : données biométriques)
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
@@ -16,8 +25,6 @@ services:
 
   web:
     build: ./realtime-front
-    ports:
-      - "8080:80"
     depends_on:
       - api
     restart: unless-stopped

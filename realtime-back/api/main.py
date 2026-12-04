@@ -1,8 +1,8 @@
 # api/main.py
-import csv
 import logging
 import os
 import re
+import threading
 from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
@@ -15,31 +15,47 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
-from api.deps import ALLOWED_ORIGINS, check_config, limiter, verify_api_key
-from core import faces
-from core.detector import MODELS, RETENTION_DAYS, Detector
+from api.deps import ALLOWED_ORIGINS, CAMERAS, MAX_ACTIVE, check_config, limiter, verify_api_key
+from core import faces, stats
+from core.detector import FACE_MODELS, MODELS, Detector
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger(__name__)
 
 DATA_DIR = os.getenv("DATA_DIR", "./data")
 
-_detector: Optional[Detector] = None
+_detectors: dict[str, Detector] = {}  # caméra -> détecteur ; "" = caméra du navigateur. Données (galerie, logs) partagées.
+_registry_lock = threading.Lock()
 
 
-def get_detector() -> Detector:
-    global _detector
-    if _detector is None:
-        _detector = Detector(DATA_DIR)
-    return _detector
+def get_detector(cam: str = Query("", max_length=50)) -> Detector:
+    """Un détecteur par caméra (le suivi ne doit pas se mélanger) ; tous partagent DATA_DIR."""
+    if cam and cam not in CAMERAS:
+        raise HTTPException(404, "Caméra inconnue.")
+    with _registry_lock:
+        if cam not in _detectors:
+            _detectors[cam] = Detector(DATA_DIR)
+        return _detectors[cam]
+
+
+def _all_detectors() -> list[Detector]:
+    with _registry_lock:  # une requête vers une nouvelle caméra peut modifier le dict pendant qu'on le parcourt
+        return list(_detectors.values())
+
+
+def sync_shared(det: Detector):
+    """Réglages et liste de surveillance sont communs : les autres détecteurs les relisent."""
+    for d in _all_detectors():
+        if d is not det:
+            d.reload_shared()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     check_config()
     yield
-    if _detector is not None:
-        _detector.stop()
+    for det in _all_detectors():
+        det.stop()
 
 
 app = FastAPI(title="Real-time detection API", version="1.0.0", lifespan=lifespan)
@@ -57,10 +73,27 @@ class StartRequest(BaseModel):
     consent: bool  # les personnes filmées sont informées et ont consenti
 
 
+class ZoneBody(BaseModel):
+    zone: Optional[list[float]] = None  # [x1, y1, x2, y2] en fractions de l'image ; null = effacer
+
+
+class RetentionBody(BaseModel):
+    days: int = Field(ge=1, le=365)
+
+
 class SettingsUpdate(BaseModel):
     tracking: Optional[bool] = None
     face_rec: Optional[bool] = None
-    model: Optional[Literal["yolo11n.pt", "yolo11n-pose.pt"]] = None
+    model: Optional[Literal[MODELS]] = None
+    blur_captures: Optional[bool] = None
+    face_model: Optional[Literal[FACE_MODELS]] = None
+    face_threshold: Optional[float] = Field(None, ge=0.05, le=0.9)  # distance cosinus max pour reconnaître
+    anti_spoofing: Optional[bool] = None
+    keep_unknowns: Optional[bool] = None
+
+
+class WatchBody(BaseModel):
+    watch: bool
 
 
 class NameBody(BaseModel):
@@ -74,16 +107,27 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/cameras", dependencies=auth)
+def cameras():
+    return list(CAMERAS)  # noms seulement : les URLs peuvent contenir des mots de passe
+
+
 @app.get("/status", dependencies=auth)
 def status(det: Detector = Depends(get_detector)):
-    return {**det.status(), "retention_days": RETENTION_DAYS, "models": list(MODELS)}
+    return {**det.status(), "retention_days": det.retention_days, "models": list(MODELS)}
 
 
 @app.post("/camera/start", dependencies=auth)
-def start(body: StartRequest, det: Detector = Depends(get_detector)):
+def start(request: Request, body: StartRequest, det: Detector = Depends(get_detector),
+          cam: str = Query("", max_length=50)):
     if not body.consent:
         raise HTTPException(400, "Consentement des personnes filmées requis.")
-    det.start()
+    if det.running:  # un seul détecteur partagé : pas de 2e session en parallèle
+        raise HTTPException(409, "Une session est déjà active. Arrêtez-la d'abord.")
+    if sum(d.running for d in _all_detectors()) >= MAX_ACTIVE:
+        raise HTTPException(503, "Trop de sessions actives sur ce serveur. Réessayez plus tard.")
+    logger.info("Consentement déclaré, session démarrée depuis %s", request.client.host if request.client else "?")
+    det.start(CAMERAS.get(cam))
     return det.status()
 
 
@@ -96,6 +140,7 @@ def stop(det: Detector = Depends(get_detector)):
 @app.put("/settings", dependencies=auth)
 def update_settings(body: SettingsUpdate, det: Detector = Depends(get_detector)):
     det.update_settings(**body.model_dump())
+    sync_shared(det)
     return det.status()
 
 
@@ -103,10 +148,13 @@ MAX_FRAME_BYTES = 2_000_000
 
 
 @app.post("/frame", dependencies=auth)
+@limiter.limit("1200/minute")
 async def frame(request: Request, det: Detector = Depends(get_detector)):
     """Image JPEG du navigateur -> même image annotée."""
     if not det.running:
         raise HTTPException(409, "Caméra arrêtée.")
+    if int(request.headers.get("content-length") or 0) > MAX_FRAME_BYTES:
+        raise HTTPException(413, "Image trop volumineuse.")
     data = await request.body()
     if len(data) > MAX_FRAME_BYTES:
         raise HTTPException(413, "Image trop volumineuse.")
@@ -115,6 +163,43 @@ async def frame(request: Request, det: Detector = Depends(get_detector)):
     except ValueError as e:
         raise HTTPException(422, str(e))
     return Response(out, media_type="image/jpeg")
+
+
+@app.get("/camera/frame", dependencies=auth)
+@limiter.limit("1200/minute")
+def camera_frame(request: Request, det: Detector = Depends(get_detector)):
+    """Dernière image annotée d'une caméra IP (le navigateur l'interroge)."""
+    if not det.running:
+        raise HTTPException(409, "Caméra arrêtée.")
+    if det.latest_jpeg is None:
+        return Response(status_code=204)
+    return Response(det.latest_jpeg, media_type="image/jpeg")
+
+
+@app.put("/zone", dependencies=auth)
+def set_zone(body: ZoneBody, det: Detector = Depends(get_detector)):
+    z = body.zone
+    if z is not None and not (len(z) == 4 and all(0 <= v <= 1 for v in z) and z[0] < z[2] and z[1] < z[3]):
+        raise HTTPException(422, "Zone invalide : [x1, y1, x2, y2] entre 0 et 1, avec x1<x2 et y1<y2.")
+    det.set_zone(z)
+    return det.status()
+
+
+@app.put("/retention", dependencies=auth)
+def set_retention(body: RetentionBody, det: Detector = Depends(get_detector)):
+    det.set_retention(body.days)
+    sync_shared(det)
+    return {"retention_days": det.retention_days}
+
+
+@app.get("/presence", dependencies=auth)
+def get_presence(det: Detector = Depends(get_detector)):
+    return stats.presence(det.db)
+
+
+@app.get("/stats", dependencies=auth)
+def get_stats(det: Detector = Depends(get_detector)):
+    return stats.compute(det.db)
 
 
 # ── Galerie ───────────────────────────────────────────────────────────
@@ -152,15 +237,57 @@ def face_image(name: str, det: Detector = Depends(get_detector)):
 
 @app.patch("/faces/{name}", dependencies=auth)
 def rename_face(name: str, body: NameBody, det: Detector = Depends(get_detector)):
-    new = _face_errors(faces.rename_face, det.faces_folder, name, body.name)
-    det.reload_faces()
+    new = _face_errors(det.rename_person, name, body.name)
+    sync_shared(det)
     return {"name": new}
+
+
+@app.get("/watchlist", dependencies=auth)
+def watchlist(det: Detector = Depends(get_detector)):
+    return sorted(det.watchlist)
+
+
+@app.put("/faces/{name}/watch", dependencies=auth)
+def watch_face(name: str, body: WatchBody, det: Detector = Depends(get_detector)):
+    """Alerte (webhook) à chaque arrivée de cette personne."""
+    _face_errors(det.set_watch, name, body.watch)
+    sync_shared(det)
+    return sorted(det.watchlist)
+
+
+@app.get("/unknowns", dependencies=auth)
+def list_unknowns(det: Detector = Depends(get_detector)):
+    return det.list_unknowns()
+
+
+@app.get("/unknowns/{filename}/image", dependencies=auth)
+def unknown_image(filename: str, det: Detector = Depends(get_detector)):
+    return FileResponse(_face_errors(det.unknown_path, filename))
+
+
+@app.post("/unknowns/{filename}/name", dependencies=auth, status_code=204)
+def name_unknown(filename: str, body: NameBody, det: Detector = Depends(get_detector)):
+    _face_errors(det.name_unknown, filename, body.name)
+
+
+@app.delete("/unknowns/{filename}", dependencies=auth, status_code=204)
+def delete_unknown(filename: str, det: Detector = Depends(get_detector)):
+    _face_errors(det.delete_unknown, filename)
+
+
+@app.get("/faces/{name}/export", dependencies=auth)
+def export_face(name: str, det: Detector = Depends(get_detector)):
+    """Toutes les données d'une personne (photos, historique, captures) dans un zip."""
+    data = _face_errors(det.export_person, name)
+    return Response(data, media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{name}.zip"'})
 
 
 @app.delete("/faces/{name}", dependencies=auth, status_code=204)
 def delete_face(name: str, det: Detector = Depends(get_detector)):
-    _face_errors(faces.delete_face, det.faces_folder, name)
-    det.reload_faces()
+    """Droit à l'effacement : photos + historique + captures de la personne."""
+    _face_errors(det.erase_person, name)
+    sync_shared(det)
 
 
 # ── Historique ────────────────────────────────────────────────────────
@@ -171,9 +298,7 @@ _CAPTURE_RE = re.compile(r"\d{8}_\d{6}_[\w \-]+\.jpg")
 @app.get("/logs", dependencies=auth)
 def list_logs(limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0),
               det: Detector = Depends(get_detector)):
-    with open(det.csv_file, newline="", encoding="utf-8") as f:
-        rows = list(csv.DictReader(f))[::-1]  # plus récent d'abord
-    return {"total": len(rows), "items": rows[offset:offset + limit]}
+    return det.db.list_logs(limit, offset)  # plus récent d'abord
 
 
 @app.get("/logs/captures/{filename}", dependencies=auth)

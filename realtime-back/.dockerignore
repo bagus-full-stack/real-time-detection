@@ -1,5 +1,6 @@
 .env
 data/
+*.pt
 tests/
 __pycache__/
 *.pyc

@@ -1,0 +1,8 @@
+# Chargé automatiquement par `docker compose` en local uniquement (Coolify ne l'utilise pas).
+services:
+  api:
+    ports:
+      - "127.0.0.1:8000:8000"   # pour `ng serve` (proxy.conf.json)
+  web:
+    ports:
+      - "8080:80"
