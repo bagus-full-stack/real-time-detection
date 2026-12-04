@@ -5,6 +5,11 @@ import numpy as np
 import glob
 import csv
 import datetime
+import time
+import logging
+import threading
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 from ultralytics import YOLO
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                              QLabel, QInputDialog, QMessageBox, QGroupBox, QCheckBox,
@@ -24,6 +29,28 @@ try:
 except ImportError:
     DEEPFACE_AVAILABLE = False
     print("❌ ERREUR : DeepFace manquant. Lancez : pip install deepface tf-keras")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("realTimeDetection")
+
+# Chemins ancrés sur le script (pas sur le dossier de lancement)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FACES_DIR = os.path.join(BASE_DIR, "visages_connus")
+MODELS_DIR = os.path.join(BASE_DIR, "modeles")
+LOGS_DIR = os.path.join(BASE_DIR, "logs")
+
+RETENTION_DAYS = 30            # RGPD : durée de conservation des logs/captures
+CSV_MAX_BYTES = 1_000_000      # rotation du CSV au-delà
+FACE_DISTANCE_THRESHOLD = 0.30  # cosine Facenet512 : plus bas = plus strict
+MAX_FPS = 30
+# Windows : DirectShow ; ailleurs : backend par défaut
+CAM_BACKEND = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+
+
+def clean_name(name):
+    """Nom de fichier sûr ; chaîne vide si rien d'exploitable."""
+    return "".join(c for c in name if c.isalnum() or c in (' ', '-', '_')).strip()
+
 
 EMOTION_FR = {
     "angry": "Colère", "disgust": "Dégoût", "fear": "Peur",
@@ -116,12 +143,18 @@ class GalleryWindow(QDialog):
     def rename_face(self, filepath, old_name):
         new_name, ok = QInputDialog.getText(self, "Renommer", f"Nouveau nom pour {old_name}:", text=old_name)
         if ok and new_name and new_name != old_name:
-            clean_name = "".join([c for c in new_name if c.isalnum() or c in (' ', '-', '_')]).strip()
-            new_path = os.path.join(self.faces_folder, f"{clean_name}.jpg")
+            safe = clean_name(new_name)
+            if not safe:
+                QMessageBox.warning(self, "Erreur", "Nom invalide.")
+                return
+            new_path = os.path.join(self.faces_folder, f"{safe}.jpg")
+            if os.path.exists(new_path):
+                QMessageBox.warning(self, "Erreur", f"« {safe} » existe déjà.")
+                return
             try:
                 os.rename(filepath, new_path)
                 self.load_images()  # Recharger la vue
-            except Exception as e:
+            except OSError as e:
                 QMessageBox.warning(self, "Erreur", f"Impossible de renommer: {e}")
 
     def delete_face(self, filepath):
@@ -131,7 +164,7 @@ class GalleryWindow(QDialog):
             try:
                 os.remove(filepath)
                 self.load_images()
-            except Exception as e:
+            except OSError as e:
                 QMessageBox.warning(self, "Erreur", f"Impossible de supprimer: {e}")
 
 
@@ -150,12 +183,12 @@ class YoloThread(QThread):
         self.conf_threshold = 0.5
         self.enable_tracking = False
         self.enable_face_rec = False
-        self.enable_analysis = True
+        self.enable_analysis = False  # minimisation des données : âge/émotion sur demande
 
         # --- GESTION DES DOSSIERS ---
-        self.model_folder = "modeles"
-        self.faces_folder = "visages_connus"
-        self.logs_folder = "logs"
+        self.model_folder = MODELS_DIR
+        self.faces_folder = FACES_DIR
+        self.logs_folder = LOGS_DIR
         self.logs_img_folder = os.path.join(self.logs_folder, "captures")
 
         for folder in [self.model_folder, self.faces_folder, self.logs_folder, self.logs_img_folder]:
@@ -167,6 +200,8 @@ class YoloThread(QThread):
             with open(self.csv_file, 'w', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
                 writer.writerow(["Date", "Heure", "Nom", "Details", "Image_Preuve"])
+
+        self.purge_old_logs()
 
         # Chargement YOLO
         self.current_model_name = "yolo11n.pt"
@@ -186,21 +221,55 @@ class YoloThread(QThread):
         self.use_hd = False
         self.resolution_needs_update = False
 
+        # DeepFace est lent : worker dédié pour ne pas figer le flux caméra
+        self.lock = threading.RLock()
+        self.pending_ids = set()
+        self.generation = 0  # incrémenté par reset_memory : invalide les résultats en vol
+        self.executor = ThreadPoolExecutor(max_workers=1)
+
+    def purge_old_logs(self):
+        """Rétention : supprime captures/CSV archivés trop vieux, archive le CSV trop gros."""
+        limit = time.time() - RETENTION_DAYS * 86400
+        # Uniquement nos propres fichiers : captures horodatées + CSV archivés
+        targets = (glob.glob(os.path.join(self.logs_img_folder, "[0-9]" * 8 + "_" + "[0-9]" * 6 + "_*.jpg"))
+                   + glob.glob(os.path.join(self.logs_folder, "historique_*.csv")))
+        for path in targets:
+            try:
+                if os.path.getmtime(path) < limit:
+                    os.remove(path)
+            except OSError as e:
+                log.warning("Purge impossible %s: %s", path, e)
+        try:
+            if os.path.getsize(self.csv_file) > CSV_MAX_BYTES:
+                stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                shutil.move(self.csv_file, os.path.join(self.logs_folder, f"historique_{stamp}.csv"))
+                with open(self.csv_file, 'w', newline='', encoding='utf-8') as f:
+                    csv.writer(f).writerow(["Date", "Heure", "Nom", "Details", "Image_Preuve"])
+        except OSError as e:
+            log.warning("Rotation CSV impossible: %s", e)
+
     def load_model(self, model_filename):
         path = os.path.join(self.model_folder, model_filename)
         target = path if os.path.exists(path) else model_filename
         try:
             return YOLO(target)
         except Exception as e:
-            print(f"Erreur chargement modèle : {e}")
+            log.error("Erreur chargement modèle : %s", e)
             return YOLO(model_filename)
 
     def run(self):
-        cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+        cap = cv2.VideoCapture(0, CAM_BACKEND)
+        if not cap.isOpened():
+            log.error("Caméra introuvable ou occupée")
+            self.log_signal.emit("❌ Caméra introuvable ou occupée")
+            return
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        frame_interval = 1.0 / MAX_FPS
+        failures = 0
 
         while self._run_flag:
+            t0 = time.time()
             # Gestion Résolution / Modèle
             if self.resolution_needs_update:
                 w, h = (1280, 720) if self.use_hd else (640, 480)
@@ -214,6 +283,14 @@ class YoloThread(QThread):
                 self.model_needs_reload = False
 
             ret, frame = cap.read()
+            if not ret:
+                failures += 1
+                if failures >= 30:
+                    self.log_signal.emit("❌ Flux caméra perdu")
+                    break
+                self.msleep(50)
+                continue
+            failures = 0
             if ret:
                 # --- DETECTION ---
                 if self.enable_tracking:
@@ -234,8 +311,8 @@ class YoloThread(QThread):
                                 self.face_saved_signal.emit(self.pending_capture_name)
                                 self.pending_capture_name = None
                                 self.reset_memory()
-                    except:
-                        pass
+                    except Exception as e:
+                        log.warning("Capture manuelle échouée: %s", e)
 
                 # --- RECONNAISSANCE & LOGGING ---
                 stats = {}
@@ -252,13 +329,25 @@ class YoloThread(QThread):
                             track_id = int(box.id[0])
 
                             # 1. Identifier
-                            if self.enable_face_rec and track_id not in self.known_names:
-                                self.process_new_face(frame, box, track_id)
+                            with self.lock:
+                                known = track_id in self.known_names
+                                pending = track_id in self.pending_ids
+                            if self.enable_face_rec and not known and not pending:
+                                crop = self.get_crop(frame, box, head_only=True).copy()
+                                with self.lock:
+                                    self.pending_ids.add(track_id)
+                                    gen = self.generation
+                                try:
+                                    self.executor.submit(self.process_new_face, crop, track_id, gen)
+                                except RuntimeError:  # executor arrêté
+                                    with self.lock:
+                                        self.pending_ids.discard(track_id)
 
                             # 2. Afficher & Logger
-                            if track_id in self.known_names:
-                                name = self.known_names[track_id]
+                            with self.lock:
+                                name = self.known_names.get(track_id)
                                 details = self.known_details.get(track_id, "")
+                            if name is not None:
 
                                 # LOG AUTOMATIQUE
                                 self.check_and_log(frame, box, name, details)
@@ -272,39 +361,50 @@ class YoloThread(QThread):
                 self.update_stats_signal.emit(stats)
                 self.change_pixmap_signal.emit(annotated_frame)
 
+            sleep_ms = int((frame_interval - (time.time() - t0)) * 1000)
+            if sleep_ms > 0:
+                self.msleep(sleep_ms)
+
         cap.release()
 
-    def process_new_face(self, full_frame, box, track_id):
-        crop = self.get_crop(full_frame, box)
-        if crop.size == 0: return
+    def process_new_face(self, crop, track_id, gen):
+        """Exécuté dans le worker DeepFace (pas dans le thread caméra)."""
+        try:
+            if crop.size == 0:
+                return
+            found_name = "Inconnu"
+            if os.listdir(self.faces_folder):
+                try:
+                    dfs = DeepFace.find(img_path=crop, db_path=self.faces_folder,
+                                        model_name="Facenet512", distance_metric="cosine",
+                                        threshold=FACE_DISTANCE_THRESHOLD,
+                                        enforce_detection=True, silent=True)
+                    if len(dfs) > 0 and not dfs[0].empty:
+                        path = dfs[0].iloc[0]['identity']
+                        found_name = os.path.splitext(os.path.basename(path))[0].capitalize()
+                except ValueError:
+                    pass  # aucun visage détectable : reste Inconnu
+                except Exception as e:
+                    log.warning("DeepFace.find: %s", e)
 
-        found_name = "Inconnu"
-        # Identification
-        if os.listdir(self.faces_folder):
-            try:
-                dfs = DeepFace.find(img_path=crop, db_path=self.faces_folder,
-                                    model_name="Facenet512", distance_metric="cosine",
-                                    enforce_detection=False, silent=True)
-                if len(dfs) > 0 and not dfs[0].empty:
-                    path = dfs[0].iloc[0]['identity']
-                    found_name = os.path.splitext(os.path.basename(path))[0].capitalize()
-            except:
-                pass
-        self.known_names[track_id] = found_name
-
-        # Analyse
-        details = ""
-        if self.enable_analysis:
-            try:
-                objs = DeepFace.analyze(img_path=crop, actions=['age', 'gender', 'emotion'], enforce_detection=False,
-                                        silent=True)
-                if objs:
-                    res = objs[0]
-                    emo = EMOTION_FR.get(res['dominant_emotion'], res['dominant_emotion'])
-                    details = f"({res['age']}a, {emo})"
-            except:
-                pass
-        self.known_details[track_id] = details
+            details = ""
+            if self.enable_analysis:
+                try:
+                    objs = DeepFace.analyze(img_path=crop, actions=['age', 'gender', 'emotion'],
+                                            enforce_detection=False, silent=True)
+                    if objs:
+                        res = objs[0]
+                        emo = EMOTION_FR.get(res['dominant_emotion'], res['dominant_emotion'])
+                        details = f"({res['age']}a, {emo})"
+                except Exception as e:
+                    log.warning("DeepFace.analyze: %s", e)
+            with self.lock:
+                if gen == self.generation:  # sinon la base a changé pendant l'analyse
+                    self.known_names[track_id] = found_name
+                    self.known_details[track_id] = details
+        finally:
+            with self.lock:
+                self.pending_ids.discard(track_id)
 
     def check_and_log(self, full_frame, box, name, details):
         """Gère l'écriture dans le CSV et la sauvegarde photo avec Cooldown"""
@@ -312,15 +412,13 @@ class YoloThread(QThread):
         timestamp = now.timestamp()
 
         # Si déjà loggé récemment, on ignore
-        if name in self.last_logged:
-            if timestamp - self.last_logged[name] < self.log_cooldown:
+        with self.lock:
+            if timestamp - self.last_logged.get(name, 0) < self.log_cooldown:
                 return
-
-        # Mise à jour du timestamp
-        self.last_logged[name] = timestamp
+            self.last_logged[name] = timestamp
 
         # Sauvegarde Photo Preuve
-        filename = f"{now.strftime('%Y%m%d_%H%M%S')}_{name}.jpg"
+        filename = f"{now.strftime('%Y%m%d_%H%M%S')}_{clean_name(name) or 'x'}.jpg"
         filepath = os.path.join(self.logs_img_folder, filename)
 
         # On sauvegarde le crop (ou toute la frame si vous préférez)
@@ -340,19 +438,22 @@ class YoloThread(QThread):
                     filename
                 ])
             self.log_signal.emit(f"📝 Log: {name} détecté et enregistré.")
-        except Exception as e:
-            print(f"Erreur log CSV: {e}")
+        except OSError as e:
+            log.error("Erreur log CSV: %s", e)
 
     def save_new_face(self, full_frame, box, name):
         crop = self.get_crop(full_frame, box)
         if crop.size == 0: return False
-        clean_name = "".join([c for c in name if c.isalnum() or c in (' ', '-', '_')]).strip()
-        path = os.path.join(self.faces_folder, f"{clean_name}.jpg")
+        safe = clean_name(name)
+        if not safe: return False
+        path = os.path.join(self.faces_folder, f"{safe}.jpg")
         try:
-            cv2.imwrite(path, crop)
+            if not cv2.imwrite(path, crop):
+                return False
             self.force_deepface_reload()  # Important
             return True
-        except:
+        except Exception as e:
+            log.error("save_new_face: %s", e)
             return False
 
     def force_deepface_reload(self):
@@ -360,11 +461,13 @@ class YoloThread(QThread):
         for pkl in glob.glob(os.path.join(self.faces_folder, "*.pkl")):
             try:
                 os.remove(pkl)
-            except:
-                pass
+            except OSError as e:
+                log.warning("Suppression %s: %s", pkl, e)
 
-    def get_crop(self, frame, box):
+    def get_crop(self, frame, box, head_only=False):
         x1, y1, x2, y2 = map(int, box.xyxy[0])
+        if head_only:  # le visage est dans le tiers haut de la silhouette
+            y2 = y1 + (y2 - y1) // 3
         h, w, _ = frame.shape
         pad_x, pad_y = int((x2 - x1) * 0.05), int((y2 - y1) * 0.05)
         return frame[max(0, y1 - pad_y):min(h, y2 + pad_y), max(0, x1 - pad_x):min(w, x2 + pad_x)]
@@ -378,9 +481,12 @@ class YoloThread(QThread):
         cv2.putText(img, text, (x1, y1 - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
     def reset_memory(self):
-        self.known_names.clear();
-        self.known_details.clear();
-        self.last_logged.clear()
+        with self.lock:
+            self.generation += 1
+            self.pending_ids.clear()
+            self.known_names.clear()
+            self.known_details.clear()
+            self.last_logged.clear()
 
     def request_capture(self, name):
         self.pending_capture_name = name
@@ -397,8 +503,15 @@ class YoloThread(QThread):
     def set_model(self, model_name):
         if model_name != self.current_model_name: self.current_model_name = model_name; self.model_needs_reload = True
 
+    def snapshot_names(self):
+        with self.lock:
+            return dict(self.known_names)
+
     def stop(self):
-        self._run_flag = False; self.wait()
+        self._run_flag = False
+        if not self.wait(5000):
+            log.error("Thread caméra non arrêté après 5 s")
+        self.executor.shutdown(wait=False, cancel_futures=True)
 
 
 # =========================================================================
@@ -410,6 +523,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("YOLOv11 - Suite Sécurité Pro")
         self.resize(1250, 800)
         self.thread = None
+        self.consented = False
         self.init_ui()
         self.create_menu()
 
@@ -496,6 +610,15 @@ class MainWindow(QMainWindow):
     # --- LOGIQUE ---
     def start_video(self):
         if self.thread is None:
+            if not self.consented:
+                ok = QMessageBox.question(
+                    self, "Données personnelles",
+                    f"Ce système filme et peut reconnaître des personnes (données biométriques).\n"
+                    f"Les journaux et captures sont conservés {RETENTION_DAYS} jours puis supprimés.\n\n"
+                    "Confirmez-vous que les personnes filmées sont informées et ont consenti ?")
+                if ok != QMessageBox.StandardButton.Yes:
+                    return
+                self.consented = True
             self.thread = YoloThread()
             self.thread.change_pixmap_signal.connect(self.update_image)
             self.thread.update_stats_signal.connect(self.update_stats)
@@ -522,8 +645,8 @@ class MainWindow(QMainWindow):
 
     def open_gallery(self):
         # On ouvre la galerie
-        folder = "visages_connus"
-        if not os.path.exists(folder): os.makedirs(folder)
+        folder = FACES_DIR
+        os.makedirs(folder, exist_ok=True)
 
         dialog = GalleryWindow(folder, self)
         dialog.exec()
@@ -555,7 +678,7 @@ class MainWindow(QMainWindow):
     def ask_name_for_face(self):
         if not self.thread or not self.thread.isRunning(): return
         name, ok = QInputDialog.getText(self, "Ajout Rapide", "Nom de la personne devant la caméra :")
-        if ok and name:
+        if ok and clean_name(name):
             self.thread.request_capture(name)
             self.update_status(f"En attente de capture pour {name}...")
 
@@ -576,9 +699,10 @@ class MainWindow(QMainWindow):
     def update_stats(self, stats):
         if not stats: return
         txt = "<b>MONITORING :</b><br><hr>"
-        if self.thread and self.thread.known_names:
+        names = self.thread.snapshot_names() if self.thread else {}
+        if names:
             txt += "<b>Personnes :</b><br>"
-            for tid, name in self.thread.known_names.items():
+            for tid, name in names.items():
                 col = "green" if name != "Inconnu" else "red"
                 txt += f"<span style='color:{col}'>• {name}</span><br>"
             txt += "<hr>"

@@ -1,0 +1,9 @@
+# Données biométriques / personnelles : ne jamais versionner
+visages_connus/
+logs/
+# Modèles et artefacts
+modeles/
+*.pt
+graphify-out/
+__pycache__/
+.idea/
