@@ -102,7 +102,7 @@ export class Cameras implements OnInit, OnDestroy {
     this.error.set('');
     for (const t of this.tiles().filter((t) => !t.running)) {
       this.api.start(this.consent, t.name).subscribe({
-        next: () => { t.running = true; this.bump(); },
+        next: (s) => { t.running = s.running; t.message = s.message; this.bump(); },
         error: (e) => this.error.set(`${t.name} : ${e.error?.detail ?? 'démarrage impossible.'}`),
       });
     }

@@ -14,6 +14,7 @@ export interface Status {
   };
   retention_days: number;
   models: string[];
+  max_zones: number; max_lines: number;
 }
 export interface Zone { name: string; rect: number[] }  // [x1, y1, x2, y2], fractions de l'image
 export interface Line { name: string; a: number[]; b: number[] }  // [x, y] ; l'« entrée » est à gauche de a -> b

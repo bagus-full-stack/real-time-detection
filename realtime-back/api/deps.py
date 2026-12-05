@@ -64,4 +64,4 @@ async def verify_api_key(key: str = Security(api_key_header)):
     return _check(key)
 
 
-limiter = Limiter(key_func=get_remote_address, default_limits=["300/minute"])
+limiter = Limiter(key_func=get_remote_address, default_limits=["600/minute"])

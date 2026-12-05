@@ -230,3 +230,20 @@ def test_shared_settings_reach_every_detector(client, tmp_path, monkeypatch):
     client.put("/faces/Bob/watch", json={"watch": True}, headers=H)
     client.put("/settings", json={"blur_captures": True, "face_threshold": 0.2}, headers=H)
     assert (other.retention_days, other.watchlist, other.blur_captures, other.face_threshold) == (9, {"bob"}, True, 0.2)
+
+
+def test_concurrent_starts_respect_max_active(client, monkeypatch):
+    """Tout démarrer envoie N requêtes à la fois : la limite ne doit pas être dépassée."""
+    import threading
+    import time
+    from api import main
+    monkeypatch.setattr(main, "MAX_ACTIVE", 1)
+    det = client.det
+    monkeypatch.setattr(type(det), "start", lambda self, url=None: (time.sleep(0.2), setattr(self, "_active", True)))
+    codes = []
+    def go():
+        codes.append(client.post("/camera/start", json={"consent": True}, headers=H).status_code)
+    ts = [threading.Thread(target=go) for _ in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert sorted(codes) == [200, 409, 409, 409]  # une seule session démarre

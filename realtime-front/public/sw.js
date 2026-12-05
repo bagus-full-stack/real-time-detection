@@ -23,8 +23,7 @@ self.addEventListener('fetch', (e) => {
   if (req.mode === 'navigate') { // réseau d'abord : un déploiement est visible tout de suite ; hors ligne, la coquille en cache
     e.respondWith(
       fetch(req).then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put('/', copy));
+        if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put('/', copy)); } // pas une page d'erreur
         return res;
       }).catch(() => caches.match('/')),
     );

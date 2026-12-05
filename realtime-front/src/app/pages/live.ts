@@ -84,8 +84,8 @@ const PRESETS: Record<string, { zone?: Zone; line?: Line }> = {
               @if (mode()) {
                 <button class="warn" (click)="mode.set(null)">Annuler le tracé</button>
               } @else {
-                <button class="warn" (click)="mode.set('zone')" [disabled]="s.settings.zones.length >= 5">Ajouter une zone</button>
-                <button class="warn" (click)="mode.set('line')" [disabled]="s.settings.lines.length >= 3">Ajouter une ligne</button>
+                <button class="warn" (click)="mode.set('zone')" [disabled]="s.settings.zones.length >= s.max_zones">Ajouter une zone</button>
+                <button class="warn" (click)="mode.set('line')" [disabled]="s.settings.lines.length >= s.max_lines">Ajouter une ligne</button>
               }
             </div>
             @if (mode() === 'zone') { <p class="hint">Trace un rectangle sur l'image.</p> }

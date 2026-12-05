@@ -35,4 +35,14 @@ describe('Live', () => {
     c.refresh();
     expect(c.error()).toBe('');
   });
+
+  it("« Inverser » échange les extrémités de la ligne choisie et garde le reste", () => {
+    const line = { name: 'porte', a: [.5, 0], b: [.5, 1] }, other = { name: 'fond', a: [0, .5], b: [1, .5] };
+    const zone = { name: 'z', rect: [0, 0, .5, .5] };
+    const withAreas = { ...status, settings: { zones: [zone], lines: [line, other] } } as unknown as Status;
+    const setAreas = vi.fn(() => of(withAreas));
+    const { c } = setup({ status: () => of(withAreas), setAreas });
+    c.flip('porte');
+    expect(setAreas).toHaveBeenCalledWith([zone], [{ ...line, a: [.5, 1], b: [.5, 0] }, other]);
+  });
 });

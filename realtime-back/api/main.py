@@ -17,6 +17,7 @@ from slowapi.middleware import SlowAPIMiddleware
 
 from api.deps import ALLOWED_ORIGINS, CAMERAS, MAX_ACTIVE, check_config, limiter, verify_api_key
 from core import faces, stats
+from core.areas import MAX_LINES, MAX_ZONES
 from core.detector import FACE_MODELS, MODELS, Detector
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -26,6 +27,7 @@ DATA_DIR = os.getenv("DATA_DIR", "./data")
 
 _detectors: dict[str, Detector] = {}  # caméra -> détecteur ; "" = caméra du navigateur. Données (galerie, logs) partagées.
 _registry_lock = threading.Lock()
+_start_lock = threading.Lock()
 
 
 def get_detector(cam: str = Query("", max_length=50)) -> Detector:
@@ -126,7 +128,8 @@ def cameras():
 
 @app.get("/status", dependencies=auth)
 def status(det: Detector = Depends(get_detector)):
-    return {**det.status(), "retention_days": det.retention_days, "models": list(MODELS)}
+    return {**det.status(), "retention_days": det.retention_days, "models": list(MODELS),
+            "max_zones": MAX_ZONES, "max_lines": MAX_LINES}
 
 
 @app.post("/camera/start", dependencies=auth)
@@ -134,12 +137,13 @@ def start(request: Request, body: StartRequest, det: Detector = Depends(get_dete
           cam: str = Query("", max_length=50)):
     if not body.consent:
         raise HTTPException(400, "Consentement des personnes filmées requis.")
-    if det.running:  # un seul détecteur partagé : pas de 2e session en parallèle
-        raise HTTPException(409, "Une session est déjà active. Arrêtez-la d'abord.")
-    if sum(d.running for d in _all_detectors()) >= MAX_ACTIVE:
-        raise HTTPException(503, "Trop de sessions actives sur ce serveur. Réessayez plus tard.")
-    logger.info("Consentement déclaré, session démarrée depuis %s", request.client.host if request.client else "?")
-    det.start(CAMERAS.get(cam))
+    with _start_lock:  # vérifier puis démarrer d'un bloc : « Tout démarrer » envoie N requêtes à la fois
+        if det.running:  # un seul détecteur partagé : pas de 2e session en parallèle
+            raise HTTPException(409, "Une session est déjà active. Arrêtez-la d'abord.")
+        if sum(d.running for d in _all_detectors()) >= MAX_ACTIVE:
+            raise HTTPException(503, "Trop de sessions actives sur ce serveur. Réessayez plus tard.")
+        logger.info("Consentement déclaré, session démarrée depuis %s", request.client.host if request.client else "?")
+        det.start(CAMERAS.get(cam))
     return det.status()
 
 
