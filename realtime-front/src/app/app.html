@@ -1,10 +1,10 @@
 <header>
-  <strong>Détection temps réel</strong>
-  <nav>
-    <a routerLink="/" routerLinkActive="on" [routerLinkActiveOptions]="{ exact: true }">Direct</a>
-    <a routerLink="/galerie" routerLinkActive="on">Galerie</a>
-    <a routerLink="/logs" routerLinkActive="on">Logs</a>
-    <a routerLink="/stats" routerLinkActive="on">Stats</a>
+  <span class="brand">Détection temps réel</span>
+  <nav aria-label="Pages">
+    <a routerLink="/" routerLinkActive="on" ariaCurrentWhenActive="page" [routerLinkActiveOptions]="{ exact: true }">Direct</a>
+    <a routerLink="/galerie" routerLinkActive="on" ariaCurrentWhenActive="page">Galerie</a>
+    <a routerLink="/logs" routerLinkActive="on" ariaCurrentWhenActive="page">Logs</a>
+    <a routerLink="/stats" routerLinkActive="on" ariaCurrentWhenActive="page">Stats</a>
   </nav>
   @if (api.key()) {
     <button class="warn user" (click)="api.logout()">Quitter</button>
@@ -14,10 +14,24 @@
 @if (!api.key()) {
   <form class="card key" (ngSubmit)="login()">
     <label for="k">Clé API</label>
-    <input id="k" type="password" name="k" [(ngModel)]="draft" autocomplete="off" />
+    <input id="k" type="password" name="k" [(ngModel)]="draft" autocomplete="off" autofocus />
     <button type="submit" [disabled]="!draft">Valider</button>
-    @if (error()) { <p class="err">{{ error() }}</p> }
+    <small class="hint">La clé reste dans cet onglet et s'efface quand tu le fermes.</small>
+    @if (error()) { <p class="err" role="alert">{{ error() }}</p> }
   </form>
 } @else {
   <main><router-outlet /></main>
+}
+
+@if (dialog.state(); as d) {
+  <dialog #dlg [attr.aria-label]="d.text" (cancel)="$event.preventDefault(); dialog.close(false)">
+    <form (ngSubmit)="dialog.close(true)">
+      <p>{{ d.text }}</p>
+      @if (d.input !== undefined) { <input name="v" [(ngModel)]="d.input" aria-label="Valeur" /> }
+      <div class="btns">
+        <button type="button" class="warn" (click)="dialog.close(false)">Annuler</button>
+        <button type="submit" [class.danger]="d.danger">{{ d.ok }}</button>
+      </div>
+    </form>
+  </dialog>
 }

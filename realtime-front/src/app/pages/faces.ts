@@ -3,13 +3,14 @@ import { FormsModule } from '@angular/forms';
 import { DomSanitizer, SafeUrl } from '@angular/platform-browser';
 import { Observable } from 'rxjs';
 import { ApiService } from '../api.service';
+import { DialogService } from '../dialog.service';
 
 @Component({
   selector: 'app-faces',
   imports: [FormsModule],
   template: `
-    <h2>Galerie des visages</h2>
-    @if (error()) { <p class="err">{{ error() }}</p> }
+    <h1>Galerie des visages</h1>
+    @if (error()) { <p class="err" role="alert">{{ error() }}</p> }
     <div class="grid">
       @for (n of names(); track n) {
         <div class="card">
@@ -19,9 +20,9 @@ import { ApiService } from '../api.service';
             <input type="checkbox" [checked]="watch().includes(n.toLowerCase())" (change)="toggleWatch(n, $any($event.target).checked)" /> Alerte
           </label>
           <div>
-            <button class="warn" (click)="rename(n)">Renommer</button>
-            <button class="warn" (click)="exportData(n)" title="Photos, historique et captures (zip)">Exporter</button>
-            <button class="danger" (click)="remove(n)" title="Efface aussi l'historique">X</button>
+            <button class="warn" (click)="rename(n)" [attr.aria-label]="'Renommer ' + n">Renommer</button>
+            <button class="warn" (click)="exportData(n)" [attr.aria-label]="'Exporter les données de ' + n" title="Photos, historique et captures (zip)">Exporter</button>
+            <button class="danger" (click)="remove(n)" [attr.aria-label]="'Supprimer ' + n" title="Efface aussi l'historique">Supprimer</button>
           </div>
         </div>
       } @empty { <p>Aucun visage enregistré.</p> }
@@ -33,11 +34,11 @@ import { ApiService } from '../api.service';
       <div class="grid">
         @for (u of unknowns(); track u) {
           <div class="card">
-            @if (unkImgs()[u]; as src) { <img [src]="src" alt="Inconnu" /> }
-            <input placeholder="Nom" [(ngModel)]="unkNames[u]" />
+            @if (unkImgs()[u]; as src) { <img [src]="src" alt="Visage inconnu" /> }
+            <input placeholder="Nom" aria-label="Nom de cette personne" [(ngModel)]="unkNames[u]" />
             <div>
-              <button (click)="nameUnknown(u)" [disabled]="!unkNames[u]">Ajouter</button>
-              <button class="danger" (click)="dropUnknown(u)">X</button>
+              <button class="warn" (click)="nameUnknown(u)" [disabled]="!unkNames[u]">Ajouter à la galerie</button>
+              <button class="danger" (click)="dropUnknown(u)" aria-label="Supprimer ce visage inconnu">Supprimer</button>
             </div>
           </div>
         }
@@ -46,17 +47,18 @@ import { ApiService } from '../api.service';
   `,
   styles: `
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 1.1rem; margin-bottom: 1.5rem; }
-    .card { display: grid; gap: .6rem; text-align: center; transition: transform .2s, border-color .2s; }
-    .card:hover { transform: translateY(-4px); border-color: var(--accent); }
+    .card { display: grid; gap: .6rem; text-align: center; transition: border-color .2s; }
+    .card:hover { border-color: var(--accent); }
     img { width: 100%; height: 170px; object-fit: cover; border-radius: 10px; }
     .card div { display: flex; gap: .4rem; justify-content: center; flex-wrap: wrap; }
     .watch { justify-content: center; color: var(--muted); font-size: .85rem; }
-    .hint { color: var(--muted); margin-top: -.5rem; }
+    .hint { margin-top: -.5rem; }
   `,
 })
 export class Faces implements OnInit, OnDestroy {
   private api = inject(ApiService);
   private san = inject(DomSanitizer);
+  private dialog = inject(DialogService);
   names = signal<string[]>([]);
   watch = signal<string[]>([]);
   unknowns = signal<string[]>([]);
@@ -64,19 +66,24 @@ export class Faces implements OnInit, OnDestroy {
   unkImgs = signal<Record<string, SafeUrl>>({});
   unkNames: Record<string, string> = {};
   error = signal('');
-  private urls: string[] = [];
+  private urls = new Map<string, string>(); // "f:nom" / "u:fichier" -> URL blob à libérer
 
   ngOnInit() { this.load(); }
-  ngOnDestroy() { this.revoke(); }
-  private revoke() { this.urls.forEach((u) => URL.revokeObjectURL(u)); this.urls = []; }
+  ngOnDestroy() { this.urls.forEach((u) => URL.revokeObjectURL(u)); this.urls.clear(); }
 
-  /** Charge les images dans un signal ; les URLs sont gardées pour être libérées. */
-  private fetchImages(items: string[], get: (n: string) => Observable<Blob>, target: typeof this.imgs) {
-    target.set({});
-    for (const n of items) {
+  /** Ne télécharge que les images qu'on n'a pas déjà ; libère celles dont l'élément a disparu. */
+  private fetchImages(items: string[], get: (n: string) => Observable<Blob>, target: typeof this.imgs, prefix: string) {
+    const cur = target();
+    const keep: Record<string, SafeUrl> = {};
+    for (const n of items) if (cur[n]) keep[n] = cur[n];
+    for (const n of Object.keys(cur)) {
+      if (!items.includes(n)) { URL.revokeObjectURL(this.urls.get(prefix + n) ?? ''); this.urls.delete(prefix + n); }
+    }
+    target.set(keep);
+    for (const n of items.filter((n) => !keep[n])) {
       get(n).subscribe((b) => {
         const u = URL.createObjectURL(b);
-        this.urls.push(u);
+        this.urls.set(prefix + n, u);
         target.update((m) => ({ ...m, [n]: this.san.bypassSecurityTrustUrl(u) }));
       });
     }
@@ -85,16 +92,15 @@ export class Faces implements OnInit, OnDestroy {
   load() {
     this.api.faces().subscribe({
       next: (ns) => {
-        this.revoke();
         this.names.set(ns);
-        this.fetchImages(ns, (n) => this.api.faceImage(n), this.imgs);
+        this.fetchImages(ns, (n) => this.api.faceImage(n), this.imgs, 'f:');
       },
       error: () => this.error.set('API injoignable ou session expirée.'),
     });
     this.api.watchlist().subscribe((w) => this.watch.set(w));
     this.api.unknowns().subscribe((us) => {
       this.unknowns.set(us);
-      this.fetchImages(us, (u) => this.api.unknownImage(u), this.unkImgs);
+      this.fetchImages(us, (u) => this.api.unknownImage(u), this.unkImgs, 'u:');
     });
   }
 
@@ -113,11 +119,13 @@ export class Faces implements OnInit, OnDestroy {
       URL.revokeObjectURL(u);
     });
   }
-  rename(n: string) {
-    const to = prompt(`Nouveau nom pour ${n} :`, n);
+  async rename(n: string) {
+    const to = await this.dialog.ask(`Nouveau nom pour ${n} :`, n, 'Renommer');
     if (to && to !== n) this.api.rename(n, to).subscribe(this.done);
   }
-  remove(n: string) {
-    if (confirm('Supprimer ce visage ET tout son historique (logs, captures) ? Irréversible.')) this.api.remove(n).subscribe(this.done);
+  async remove(n: string) {
+    const ok = await this.dialog.confirm(
+      `Supprimer ${n} définitivement, avec son historique (logs et captures) ? Impossible à annuler.`, 'Supprimer définitivement', true);
+    if (ok) this.api.remove(n).subscribe(this.done);
   }
 }

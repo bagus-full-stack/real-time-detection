@@ -6,30 +6,34 @@ const PAGE = 25;
 @Component({
   selector: 'app-logs',
   template: `
-    <h2>Historique ({{ total() }})</h2>
-    @if (error()) { <p class="err">{{ error() }}</p> }
-    <table class="card">
-      <thead><tr><th>Date</th><th>Heure</th><th>Nom</th><th>Détails</th><th>Preuve</th></tr></thead>
-      <tbody>
-        @for (r of rows(); track r.Image_Preuve) {
-          <tr>
-            <td>{{ r.Date }}</td><td>{{ r.Heure }}</td><td>{{ r.Nom }}</td><td>{{ r.Details }}</td>
-            <td><button (click)="open(r.Image_Preuve)">Voir</button></td>
-          </tr>
-        }
-      </tbody>
-    </table>
-    <p>
-      <button (click)="go(-PAGE)" [disabled]="offset() === 0">Précédent</button>
-      <button (click)="go(PAGE)" [disabled]="offset() + PAGE >= total()">Suivant</button>
+    <h1>Historique ({{ total() }})</h1>
+    @if (error()) { <p class="err" role="alert">{{ error() }}</p> }
+    <div class="card scroll">
+      <table>
+        <thead><tr><th>Date</th><th>Heure</th><th>Nom</th><th>Détails</th><th>Capture</th></tr></thead>
+        <tbody>
+          @for (r of rows(); track $index) {
+            <tr>
+              <td>{{ r.Date }}</td><td>{{ r.Heure }}</td><td>{{ r.Nom }}</td><td>{{ r.Details }}</td>
+              <td><button class="warn" (click)="open(r.Image_Preuve)" [attr.aria-label]="'Ouvrir la capture de ' + r.Nom + ' à ' + r.Heure">Ouvrir</button></td>
+            </tr>
+          } @empty { <tr><td colspan="5">Aucune détection pour le moment.</td></tr> }
+        </tbody>
+      </table>
+    </div>
+    <p class="pager">
+      <button class="warn" (click)="go(-PAGE)" [disabled]="offset() === 0">Précédent</button>
+      <span class="hint">Page {{ offset() / PAGE + 1 }} sur {{ pages() }}</span>
+      <button class="warn" (click)="go(PAGE)" [disabled]="offset() + PAGE >= total()">Suivant</button>
     </p>
   `,
   styles: `
-    table { width: 100%; border-collapse: collapse; }
+    .scroll { overflow-x: auto; padding: .5rem 1.1rem; }
+    table { width: 100%; border-collapse: collapse; min-width: 560px; }
     th { color: var(--muted); font-size: .75rem; text-transform: uppercase; letter-spacing: .06em; }
-    td, th { padding: .65rem .5rem; text-align: left; border-bottom: 1px solid var(--border); }
+    td, th { padding: .5rem; text-align: left; border-bottom: 1px solid var(--border); }
     tbody tr:hover { background: rgb(255 255 255 / .04); }
-    p { display: flex; gap: .5rem; }
+    .pager { display: flex; gap: .75rem; align-items: center; }
   `,
 })
 export class Logs implements OnInit {
@@ -39,6 +43,7 @@ export class Logs implements OnInit {
   total = signal(0);
   offset = signal(0);
   error = signal('');
+  pages = () => Math.max(1, Math.ceil(this.total() / PAGE));
 
   ngOnInit() { this.load(); }
 
@@ -51,7 +56,11 @@ export class Logs implements OnInit {
   go(delta: number) { this.offset.update((o) => Math.max(0, o + delta)); this.load(); }
   open(file: string) {
     this.api.captureImage(file).subscribe({
-      next: (b) => window.open(URL.createObjectURL(b)),
+      next: (b) => {
+        const u = URL.createObjectURL(b);
+        window.open(u);
+        setTimeout(() => URL.revokeObjectURL(u), 60_000); // l'onglet a eu le temps de charger l'image
+      },
       error: () => this.error.set('Capture supprimée (rétention) ou introuvable.'),
     });
   }

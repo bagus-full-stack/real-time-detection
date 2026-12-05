@@ -5,9 +5,9 @@ import { Logs } from './pages/logs';
 import { StatsPage } from './pages/stats';
 
 export const routes: Routes = [
-  { path: '', component: Live },
-  { path: 'galerie', component: Faces },
-  { path: 'logs', component: Logs },
-  { path: 'stats', component: StatsPage },
+  { path: '', component: Live, title: 'Direct · Détection temps réel' },
+  { path: 'galerie', component: Faces, title: 'Galerie · Détection temps réel' },
+  { path: 'logs', component: Logs, title: 'Logs · Détection temps réel' },
+  { path: 'stats', component: StatsPage, title: 'Stats · Détection temps réel' },
   { path: '**', redirectTo: '' },
 ];
