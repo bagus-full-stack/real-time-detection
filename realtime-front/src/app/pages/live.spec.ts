@@ -4,7 +4,7 @@ import { ApiService, Status } from '../api.service';
 import { Live } from './live';
 
 const status = { running: false, message: '', stats: {}, people: {}, retention_days: 30, models: [],
-  settings: { zone: null } } as unknown as Status;
+  settings: { zones: [], lines: [] } } as unknown as Status;
 
 function setup(api: Partial<Record<keyof ApiService, unknown>>) {
   const fake = { cam: () => '', cameras: () => of([]), status: () => of(status), ...api };

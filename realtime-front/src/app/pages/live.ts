@@ -1,12 +1,16 @@
 import { Component, ElementRef, OnDestroy, OnInit, inject, signal, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ApiService, SettingsPatch, Status } from '../api.service';
+import { ApiService, Line, SettingsPatch, Status, Zone } from '../api.service';
+import { DialogService } from '../dialog.service';
 
 type Box = { x1: number; y1: number; x2: number; y2: number };
 const clamp = (v: number) => Math.min(1, Math.max(0, v));
-/** Zones prédéfinies : alternative au tracé à la souris (clavier, lecteur d'écran). [x1, y1, x2, y2] en fractions. */
-const PRESETS: Record<string, number[]> = {
-  left: [0, 0, .5, 1], right: [.5, 0, 1, 1], top: [0, 0, 1, .5], bottom: [0, .5, 1, 1], center: [.25, .25, .75, .75],
+/** Zones et lignes prédéfinies : alternative au tracé à la souris (clavier, lecteur d'écran). Fractions de l'image. */
+const PRESETS: Record<string, { zone?: Zone; line?: Line }> = {
+  left: { zone: { name: 'Moitié gauche', rect: [0, 0, .5, 1] } }, right: { zone: { name: 'Moitié droite', rect: [.5, 0, 1, 1] } },
+  top: { zone: { name: 'Moitié haute', rect: [0, 0, 1, .5] } }, bottom: { zone: { name: 'Moitié basse', rect: [0, .5, 1, 1] } },
+  center: { zone: { name: 'Centre', rect: [.25, .25, .75, .75] } },
+  vline: { line: { name: 'Ligne verticale', a: [.5, 0], b: [.5, 1] } }, hline: { line: { name: 'Ligne horizontale', a: [0, .5], b: [1, .5] } },
 };
 
 @Component({
@@ -19,11 +23,17 @@ const PRESETS: Record<string, number[]> = {
         <span class="pill" [class.on]="streaming()">{{ streaming() ? 'EN DIRECT' : 'ARRÊTÉ' }}</span>
         <video #cam muted playsinline hidden></video>
         @if (streaming()) {
-          <div class="stage" [class.draw]="drawing()" (pointerdown)="dragStart($event)" (pointermove)="dragMove($event)" (pointerup)="dragEnd()">
+          <div class="stage" [class.draw]="mode()" (pointerdown)="dragStart($event)" (pointermove)="dragMove($event)" (pointerup)="dragEnd()">
             <img [src]="frameUrl()" [alt]="'Flux caméra annoté. ' + summary()" draggable="false" />
             @if (sel(); as r) {
-              <div class="sel" [style.left.%]="r.x1 * 100" [style.top.%]="r.y1 * 100"
-                   [style.width.%]="(r.x2 - r.x1) * 100" [style.height.%]="(r.y2 - r.y1) * 100"></div>
+              @if (mode() === 'line') {
+                <svg class="ov" viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden="true">
+                  <line [attr.x1]="r.x1" [attr.y1]="r.y1" [attr.x2]="r.x2" [attr.y2]="r.y2" />
+                </svg>
+              } @else {
+                <div class="sel" [style.left.%]="r.x1 * 100" [style.top.%]="r.y1 * 100"
+                     [style.width.%]="(r.x2 - r.x1) * 100" [style.height.%]="(r.y2 - r.y1) * 100"></div>
+              }
             }
           </div>
         } @else {
@@ -71,15 +81,37 @@ const PRESETS: Record<string, number[]> = {
           @if (streaming()) {
             <hr />
             <div class="row">
-              <button class="warn" (click)="drawing.set(!drawing())">{{ drawing() ? 'Annuler le tracé' : 'Tracer une zone' }}</button>
-              @if (s.settings.zone) { <button class="warn" (click)="clearZone()">Effacer la zone</button> }
+              @if (mode()) {
+                <button class="warn" (click)="mode.set(null)">Annuler le tracé</button>
+              } @else {
+                <button class="warn" (click)="mode.set('zone')" [disabled]="s.settings.zones.length >= 5">Ajouter une zone</button>
+                <button class="warn" (click)="mode.set('line')" [disabled]="s.settings.lines.length >= 3">Ajouter une ligne</button>
+              }
             </div>
-            <select aria-label="Zone prédéfinie (alternative au tracé)" (change)="preset($any($event.target))">
-              <option value="">Zone prédéfinie…</option>
-              <option value="left">Moitié gauche</option><option value="right">Moitié droite</option>
-              <option value="top">Moitié haute</option><option value="bottom">Moitié basse</option>
-              <option value="center">Centre</option>
+            @if (mode() === 'zone') { <p class="hint">Trace un rectangle sur l'image.</p> }
+            @if (mode() === 'line') { <p class="hint">Trace la ligne que les personnes traversent. La flèche sur l'image indique le sens « entrée ».</p> }
+            <select aria-label="Zone ou ligne prédéfinie (alternative au tracé)" (change)="preset($any($event.target))">
+              <option value="">Zone ou ligne prédéfinie…</option>
+              <option value="left">Zone : moitié gauche</option><option value="right">Zone : moitié droite</option>
+              <option value="top">Zone : moitié haute</option><option value="bottom">Zone : moitié basse</option>
+              <option value="center">Zone : centre</option>
+              <option value="vline">Ligne : verticale</option><option value="hline">Ligne : horizontale</option>
             </select>
+            @for (z of s.settings.zones; track z.name) {
+              <div class="area">
+                <span>Zone · {{ z.name }}</span>
+                <button class="warn" (click)="removeZone(z.name)" [attr.aria-label]="'Supprimer la zone ' + z.name">Supprimer</button>
+              </div>
+            }
+            @for (l of s.settings.lines; track l.name) {
+              <div class="area">
+                <span>Ligne · {{ l.name }}</span>
+                <span class="row">
+                  <button class="warn" (click)="flip(l.name)" [attr.aria-label]="'Inverser le sens de la ligne ' + l.name">Inverser</button>
+                  <button class="warn" (click)="removeLine(l.name)" [attr.aria-label]="'Supprimer la ligne ' + l.name">Supprimer</button>
+                </span>
+              </div>
+            }
             <div class="row">
               <input placeholder="Nom à enregistrer" aria-label="Nom à enregistrer" [(ngModel)]="newName" />
               <button class="warn" (click)="capture()" [disabled]="!newName">Ajouter une photo</button>
@@ -131,6 +163,9 @@ const PRESETS: Record<string, number[]> = {
     .stage { position: relative; width: 100%; touch-action: none; user-select: none; }
     .stage.draw { cursor: crosshair; }
     img { width: 100%; border-radius: 10px; display: block; }
+    .ov { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    .ov line { stroke: var(--accent2); stroke-width: 3; stroke-dasharray: 8 5; vector-effect: non-scaling-stroke; }
+    .area { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
     .sel { position: absolute; border: 2px dashed var(--accent2); background: rgb(34 211 238 / .15); pointer-events: none; }
     .pill { position: absolute; top: 1rem; left: 1rem; z-index: 1; font-size: .7rem; font-weight: 700; letter-spacing: .08em;
       padding: .25rem .65rem; border-radius: 99px; background: rgb(0 0 0 / .7); border: 1px solid var(--border); }
@@ -157,6 +192,7 @@ const PRESETS: Record<string, number[]> = {
 })
 export class Live implements OnInit, OnDestroy {
   api = inject(ApiService);
+  private dialog = inject(DialogService);
   st = signal<Status | null>(null);
   error = signal('');
   cams = signal<string[]>([]);
@@ -166,7 +202,7 @@ export class Live implements OnInit, OnDestroy {
   retention = 0;
   streaming = signal(false);
   frameUrl = signal('');
-  drawing = signal(false);
+  mode = signal<'zone' | 'line' | null>(null); // ce qu'on est en train de tracer
   private drag = signal<Box | null>(null);
   sel = () => this.drag();
   private cam = viewChild.required<ElementRef<HTMLVideoElement>>('cam');
@@ -244,7 +280,7 @@ export class Live implements OnInit, OnDestroy {
 
   private halt() {
     this.streaming.set(false);
-    this.drawing.set(false);
+    this.mode.set(null);
     this.media?.getTracks().forEach((t) => t.stop());
     this.media = undefined;
   }
@@ -292,7 +328,7 @@ export class Live implements OnInit, OnDestroy {
     return { x: clamp((e.clientX - r.left) / r.width), y: clamp((e.clientY - r.top) / r.height) };
   }
   dragStart(e: PointerEvent) {
-    if (!this.drawing()) return;
+    if (!this.mode()) return;
     const p = this.pos(e);
     this.drag.set({ x1: p.x, y1: p.y, x2: p.x, y2: p.y });
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -301,22 +337,35 @@ export class Live implements OnInit, OnDestroy {
     const d = this.drag();
     if (d) { const p = this.pos(e); this.drag.set({ ...d, x2: p.x, y2: p.y }); }
   }
-  dragEnd() {
-    const d = this.drag();
+  async dragEnd() {
+    const d = this.drag(), mode = this.mode(), set = this.st()?.settings;
     this.drag.set(null);
-    this.drawing.set(false);
-    if (!d) return;
-    const [x1, x2] = [Math.min(d.x1, d.x2), Math.max(d.x1, d.x2)];
-    const [y1, y2] = [Math.min(d.y1, d.y2), Math.max(d.y1, d.y2)];
-    if (x2 - x1 < 0.02 || y2 - y1 < 0.02) return; // simple clic : pas de zone
-    this.api.setZone([x1, y1, x2, y2]).subscribe(this.act);
+    this.mode.set(null);
+    if (!d || !mode || !set) return;
+    if (mode === 'zone') {
+      const [x1, x2] = [Math.min(d.x1, d.x2), Math.max(d.x1, d.x2)];
+      const [y1, y2] = [Math.min(d.y1, d.y2), Math.max(d.y1, d.y2)];
+      if (x2 - x1 < 0.02 || y2 - y1 < 0.02) return; // simple clic : pas de zone
+      const name = await this.dialog.ask('Nom de la zone :', `Zone ${set.zones.length + 1}`, 'Ajouter');
+      if (name) this.putAreas([...set.zones, { name, rect: [x1, y1, x2, y2] }], set.lines);
+    } else {
+      if (Math.hypot(d.x2 - d.x1, d.y2 - d.y1) < 0.03) return;
+      const name = await this.dialog.ask('Nom de la ligne :', `Ligne ${set.lines.length + 1}`, 'Ajouter');
+      if (name) this.putAreas(set.zones, [...set.lines, { name, a: [d.x1, d.y1], b: [d.x2, d.y2] }]);
+    }
   }
   preset(el: HTMLSelectElement) {
-    const z = PRESETS[el.value];
-    el.value = ''; // le menu redevient « Zone prédéfinie… »
-    if (z) this.api.setZone(z).subscribe(this.act);
+    const p = PRESETS[el.value], set = this.st()?.settings;
+    el.value = ''; // le menu redevient « prédéfinie… »
+    if (!p || !set) return;
+    if (p.zone) this.putAreas([...set.zones, p.zone], set.lines);
+    else this.putAreas(set.zones, [...set.lines, p.line!]);
   }
-  clearZone() { this.api.setZone(null).subscribe(this.act); }
+  removeZone(name: string) { const s = this.st()!.settings; this.putAreas(s.zones.filter((z) => z.name !== name), s.lines); }
+  removeLine(name: string) { const s = this.st()!.settings; this.putAreas(s.zones, s.lines.filter((l) => l.name !== name)); }
+  /** Inverser le sens « entrée » = échanger les deux extrémités. */
+  flip(name: string) { const s = this.st()!.settings; this.putAreas(s.zones, s.lines.map((l) => (l.name === name ? { ...l, a: l.b, b: l.a } : l))); }
+  private putAreas(zones: Zone[], lines: Line[]) { this.api.setAreas(zones, lines).subscribe(this.act); }
 
   set(s: SettingsPatch) { this.api.settings(s).subscribe(this.act); }
   saveRetention() {

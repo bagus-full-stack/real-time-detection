@@ -107,11 +107,33 @@ def test_stats(client):
     assert r["by_day"] == {"2026-01-01": 2, "2026-01-02": 1} and r["by_name"]["Bob"] == 2
 
 
-def test_zone_validation(client):
+def test_areas_validation_and_persistence(client, tmp_path):
+    zone = {"name": "porte", "rect": [0.1, 0.1, 0.6, 0.6]}
     for bad in ([0.5, 0.5, 0.2, 0.9], [0, 0, 2, 1], [0, 0, 1]):
-        assert client.put("/zone", json={"zone": bad}, headers=H).status_code == 422
-    assert client.put("/zone", json={"zone": [0.1, 0.1, 0.6, 0.6]}, headers=H).json()["settings"]["zone"] == [0.1, 0.1, 0.6, 0.6]
-    assert client.put("/zone", json={"zone": None}, headers=H).json()["settings"]["zone"] is None
+        assert client.put("/areas", json={"zones": [{"name": "x", "rect": bad}]}, headers=H).status_code == 422
+    assert client.put("/areas", json={"zones": [zone, {**zone, "name": "PORTE"}]}, headers=H).status_code == 422  # nom en double
+    assert client.put("/areas", json={"lines": [{"name": "l", "a": [0.5, 0.5], "b": [0.5, 0.51]}]}, headers=H).status_code == 422  # trop courte
+    assert client.put("/areas", json={"zones": [zone] * 6}, headers=H).status_code == 422
+    line = {"name": "entree", "a": [0.5, 0], "b": [0.5, 1]}
+    s = client.put("/areas", json={"zones": [zone], "lines": [line]}, headers=H).json()["settings"]
+    assert s["zones"] == [zone] and s["lines"] == [line]
+    assert Detector(str(tmp_path)).zones == [zone]  # relu depuis la base après un redémarrage
+    assert client.put("/areas", json={}, headers=H).json()["settings"]["zones"] == []
+
+
+def test_logs_filter_by_name_zone_and_date(client):
+    db = client.det.db
+    db.add_log("2026-01-01", "09:00:00", "Bob", "", "a.jpg")
+    db.add_log("2026-01-02", "09:00:00", "Zone (entrée)", "Porte 100%", "b.jpg")
+    db.add_log("2026-01-02", "10:00:00", "Eve", "", "c.jpg")
+    def get(**p):
+        return client.get("/logs", params=p, headers=H).json()
+    assert get()["total"] == 3
+    assert [r["Nom"] for r in get(q="bo")["items"]] == ["Bob"]
+    assert [r["Nom"] for r in get(q="porte")["items"]] == ["Zone (entrée)"]  # cherche aussi dans le détail
+    assert get(date="2026-01-02")["total"] == 2
+    assert get(q="e", date="2026-01-02")["total"] == 2 and get(q="_")["total"] == 0  # _ n'est pas un joker
+    assert client.get("/logs", params={"date": "hier"}, headers=H).status_code == 422
 
 
 def test_retention_is_validated_and_persisted(client, tmp_path):

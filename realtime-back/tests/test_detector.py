@@ -160,18 +160,50 @@ def test_zone_counts_entries_once_per_person(det):
         pytest.skip("cv2 réel requis")
     frame = np.zeros((100, 100, 3), dtype=np.uint8)
     det.model = FakeModel()
-    det.set_zone([0, 0, 0.6, 0.6])
+    det.set_areas([{"name": "porte", "rect": [0, 0, 0.6, 0.6]}, {"name": "fond", "rect": [0.7, 0.7, 1, 1]}], [])
     det.model.boxes = [FakeBox(1, 30, 30)]
     det.process_image(frame)
     det.process_image(frame)  # même personne, toujours dedans : une seule entrée
-    assert det.zone_entries == 1 and det.stats["Dans la zone"] == 1
-    det.model.boxes = [FakeBox(1, 90, 90)]  # sort
+    assert det.zone_entries == {"porte": 1, "fond": 0} and det.stats["Zone porte · présents"] == 1
+    det.model.boxes = [FakeBox(1, 90, 90)]  # sort de « porte », entre dans « fond » : cooldown séparé par zone
     det.process_image(frame)
-    assert det.stats["Dans la zone"] == 0
+    assert det.stats["Zone porte · présents"] == 0 and det.zone_entries["fond"] == 1
     det.model.boxes = [FakeBox(1, 30, 30)]  # revient
     det.process_image(frame)
-    assert det.zone_entries == 2
-    assert any(r["Nom"].startswith("Zone") for r in det.db.list_logs(10, 0)["items"])
+    assert det.zone_entries["porte"] == 2
+    logs = det.db.list_logs(10, 0)["items"]
+    assert {r["Details"] for r in logs if r["Nom"] == "Zone (entrée)"} == {"porte", "fond"}
+
+
+def test_line_counts_each_way_and_ignores_jitter(det, monkeypatch):
+    from tests.conftest import REAL_LIBS
+    if not REAL_LIBS:
+        pytest.skip("cv2 réel requis")
+    from core import detector
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    det.model = FakeModel()
+    det.set_areas([], [{"name": "porte", "a": [0.5, 0], "b": [0.5, 1]}])  # verticale, de haut en bas
+    def move(x):
+        det.model.boxes = [FakeBox(1, x, 50)]
+        det.process_image(frame)
+    move(20); move(80)  # gauche -> droite
+    assert det.line_counts["porte"] == [0, 1] and det.stats["Ligne porte · sorties"] == 1
+    move(20)  # retour immédiat : c'est le cadre qui tremble, pas une 2e personne
+    assert det.line_counts["porte"] == [0, 1]
+    monkeypatch.setattr(detector, "LINE_GUARD", 0)
+    move(80); move(20)  # sans garde : droite -> gauche = une entrée
+    assert det.line_counts["porte"][0] == 1
+    names = [r["Nom"] for r in det.db.list_logs(10, 0)["items"]]
+    assert "Passage (entrée)" in names and "Passage (sortie)" in names  # chaque passage est journalisé, sans cooldown
+
+
+def test_passages_do_not_alert_and_are_not_people(det, monkeypatch):
+    from core import detector
+    monkeypatch.setattr(detector, "ALERT_WEBHOOK_URL", "https://hook.example/x")
+    monkeypatch.setattr(detector.urllib.request, "urlopen", lambda *a, **k: pytest.fail("un passage n'alerte pas"))
+    det.check_and_log(np.zeros((20, 20, 3), dtype=np.uint8), Box(), "Passage (entrée)", "porte", cooldown=False)
+    from core import stats
+    assert stats.presence(det.db) == []  # pas une personne
 
 
 def test_blur_hides_head_without_touching_frame(det):
@@ -422,7 +454,7 @@ def test_unknown_folder_is_capped(det, monkeypatch):
 
 def test_watchlist_alerts_only_watched_known_people(det, monkeypatch):
     sent = []
-    monkeypatch.setattr(Detector, "send_alert", staticmethod(lambda name, when: sent.append(name)))
+    monkeypatch.setattr(Detector, "send_alert", staticmethod(lambda name, when, details="": sent.append(name)))
     open(os.path.join(det.faces_folder, "Bob.jpg"), "wb").write(b"x")
     frame = np.zeros((20, 20, 3), np.uint8)
     det.check_and_log(frame, Box(), "Bob")

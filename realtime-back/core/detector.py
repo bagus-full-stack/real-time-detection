@@ -5,6 +5,7 @@ import glob
 import io
 import json
 import logging
+import math
 import os
 import shutil
 import sqlite3
@@ -23,10 +24,10 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-from core import faces
+from core import areas, faces
 from core.db import FIELDS, get_db
 from core.faces import clean_name, next_photo_path, person_of
-from core.stats import NOT_PEOPLE, SPOOF_EVENT, ZONE_EVENT
+from core.stats import LINE_IN, LINE_OUT, NOT_PEOPLE, SPOOF_EVENT, ZONE_EVENT
 
 try:
     from deepface import DeepFace
@@ -52,12 +53,13 @@ FACE_DISTANCE_THRESHOLD = float(os.getenv("FACE_DISTANCE_THRESHOLD", "0.30"))
 CAPTURE_TIMEOUT = 30  # s : au-delà, "Ajouter l'inconnu" est annulé
 MODELS = ("yolo26n.pt", "yolo26n-pose.pt")
 LOST_AFTER_FAILS = 30  # lectures ratées de suite avant de déclarer le flux perdu
+LINE_GUARD = 2.0  # s : une même personne ne compte qu'une traversée par ligne dans ce délai (le cadre qui tremble sur la ligne)
 RECONNECT_DELAY = 5.0  # s entre deux tentatives de reconnexion d'une caméra IP
 TRACK_TTL = 600.0  # s : un identifiant de suivi non revu depuis ce délai est oublié
 
 
 class Detector:
-    def __init__(self, data_dir: str):
+    def __init__(self, data_dir: str, name: str = ""):
         self.model_folder = os.path.join(data_dir, "models")
         self.faces_folder = os.path.join(data_dir, "faces")
         self.logs_folder = os.path.join(data_dir, "logs")
@@ -74,8 +76,12 @@ class Detector:
         self.log_cooldown = 30
         self.reload_shared()
         self.unknown_folder = os.path.join(data_dir, "unknown")
-        self.zone = None  # (x1, y1, x2, y2) en fractions 0..1 de l'image
-        self.zone_inside, self.zone_entries = set(), 0
+        # zones et lignes de cette caméra (fractions 0..1 de l'image), gardées dans la base : elles survivent à un redémarrage
+        self.area_key = f"areas:{name}"
+        saved = self.db.all_settings().get(self.area_key) or {}
+        self.zones, self.lines = saved.get("zones", []), saved.get("lines", [])
+        self.last_pos, self.line_seen = {}, {}  # personne suivie -> (centre, instant) ; (personne, ligne) -> instant
+        self._reset_counts()
 
         self.model = None
         self.model_needs_reload = False
@@ -156,7 +162,8 @@ class Detector:
             self.executor.shutdown(wait=False, cancel_futures=True)
         with self._proc_lock:
             self.model = None  # libère la mémoire quand personne n'utilise le détecteur
-            self.zone_inside, self.zone_entries, self.latest_jpeg = set(), 0, None
+            self._reset_counts()
+            self.latest_jpeg = None
         self.reset_memory()
 
     def _stream_loop(self, url, stop):
@@ -218,7 +225,7 @@ class Detector:
                 "settings": {
                     "tracking": self.enable_tracking, "face_rec": self.enable_face_rec,
                     "model": self.current_model_name, "blur_captures": self.blur_captures,
-                    "zone": list(self.zone) if self.zone else None,
+                    "zones": [dict(z) for z in self.zones], "lines": [dict(ln) for ln in self.lines],
                     "face_model": self.face_model, "face_models": list(FACE_MODELS),
                     "face_threshold": round(self.effective_threshold(), 2),
                     "anti_spoofing": self.anti_spoofing, "keep_unknowns": self.keep_unknowns,
@@ -266,10 +273,20 @@ class Detector:
         from deepface.modules import verification  # seuils recommandés par DeepFace pour les autres modèles
         return verification.find_threshold(self.face_model, "cosine")
 
-    def set_zone(self, zone):
+    def set_areas(self, zones: list[dict], lines: list[dict]):
+        """Remplace toutes les zones et lignes. ValueError si invalide ; les compteurs repartent de zéro."""
+        zones, lines = areas.clean_areas(zones, lines)
         with self._proc_lock:
-            self.zone = tuple(zone) if zone else None
-            self.zone_inside, self.zone_entries = set(), 0
+            self.zones, self.lines = zones, lines
+            self._reset_counts()
+        self.db.save_settings({self.area_key: {"zones": zones, "lines": lines}})
+
+    def _reset_counts(self):
+        self.zone_inside = {z["name"]: set() for z in self.zones}
+        self.zone_entries = {z["name"]: 0 for z in self.zones}
+        self.line_counts = {ln["name"]: [0, 0] for ln in self.lines}  # [entrées, sorties]
+        self.last_pos.clear()
+        self.line_seen.clear()
 
     def set_retention(self, days: int):
         self.retention_days = days
@@ -325,6 +342,9 @@ class Detector:
                 for per_track in (self.last_check, self.votes, self.scores, self.known_names):
                     per_track.pop(tid, None)
                 self.unknown_saved.discard(tid)
+        # les positions sont lues sous _proc_lock (comme ici) ; elles n'ont rien à voir avec la reconnaissance faciale
+        self.last_pos = {t: v for t, v in self.last_pos.items() if v[1] >= cutoff}
+        self.line_seen = {k: t for k, t in self.line_seen.items() if t >= cutoff}
 
     # ── Traitement des images ─────────────────────────────────────────────────
 
@@ -386,25 +406,15 @@ class Detector:
                 log.warning("Capture manuelle échouée: %s", e)
 
         stats = {}
-        zone_px, inside_now = None, set()
-        if self.zone:
-            h, w = frame.shape[:2]
-            zone_px = (int(self.zone[0] * w), int(self.zone[1] * h), int(self.zone[2] * w), int(self.zone[3] * h))
-            cv2.rectangle(annotated, zone_px[:2], zone_px[2:], (0, 200, 255), 2)
+        inside_now = {z["name"]: set() for z in self.zones}
+        self._draw_areas(annotated)
         do_faces = self.enable_tracking and DEEPFACE_AVAILABLE and "pose" not in self.current_model_name
         if result.boxes:
             for box in result.boxes:
                 cls_name = self.model.names[int(box.cls[0])]
                 stats[cls_name] = stats.get(cls_name, 0) + 1
-                if zone_px and cls_name == "person" and box.id is not None:
-                    bx1, by1, bx2, by2 = map(int, box.xyxy[0])
-                    if zone_px[0] <= (bx1 + bx2) // 2 <= zone_px[2] and zone_px[1] <= (by1 + by2) // 2 <= zone_px[3]:
-                        tid = int(box.id[0])
-                        inside_now.add(tid)
-                        if tid not in self.zone_inside:
-                            # shortcut: un identifiant de suivi perdu puis recréé compte une entrée de plus ; OK en usage normal
-                            self.zone_entries += 1
-                            self.check_and_log(frame, box, ZONE_EVENT)
+                if cls_name == "person" and box.id is not None and (self.zones or self.lines):
+                    self._track_areas(frame, box, inside_now)
                 if not (do_faces and cls_name == "person" and box.id is not None):
                     continue
                 track_id = int(box.id[0])
@@ -431,15 +441,57 @@ class Detector:
                     pct = f"{score}%" if score is not None else ""
                     self.check_and_log(frame, box, name, pct)  # le score va dans la colonne Details du log
                     self.draw_custom_label(annotated, box, f"{name} {pct}".strip(), name)
-        if zone_px:
-            self.zone_inside = inside_now
-            stats["Dans la zone"], stats["Entrées zone"] = len(inside_now), self.zone_entries
+        self.zone_inside = inside_now
+        for z in self.zones:
+            stats[f"Zone {z['name']} · présents"] = len(inside_now[z["name"]])
+            stats[f"Zone {z['name']} · entrées"] = self.zone_entries[z["name"]]
+        for ln in self.lines:
+            stats[f"Ligne {ln['name']} · entrées"], stats[f"Ligne {ln['name']} · sorties"] = self.line_counts[ln["name"]]
         if "pose" in self.current_model_name and result.keypoints is not None:
             stats["Squelettes"] = len(result.keypoints)
 
         with self.lock:
             self.stats = stats
         return annotated
+
+    def _track_areas(self, frame, box, inside_now):
+        """Entrées dans les zones et traversées des lignes pour une personne suivie."""
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = map(int, box.xyxy[0])
+        tid, now = int(box.id[0]), time.time()
+        cur = ((x1 + x2) / 2 / w, (y1 + y2) / 2 / h)
+        for z in self.zones:
+            if areas.inside(z["rect"], cur):
+                inside_now[z["name"]].add(tid)
+                if tid not in self.zone_inside[z["name"]]:
+                    # shortcut: un identifiant de suivi perdu puis recréé compte une entrée de plus ; OK en usage normal
+                    self.zone_entries[z["name"]] += 1
+                    self.check_and_log(frame, box, ZONE_EVENT, z["name"])
+        prev = self.last_pos.get(tid)
+        if prev:
+            for ln in self.lines:
+                way = areas.crossed(ln["a"], ln["b"], prev[0], cur)
+                if way and now - self.line_seen.get((tid, ln["name"]), 0) > LINE_GUARD:
+                    self.line_seen[(tid, ln["name"])] = now
+                    self.line_counts[ln["name"]][0 if way > 0 else 1] += 1
+                    self.check_and_log(frame, box, LINE_IN if way > 0 else LINE_OUT, ln["name"], cooldown=False)
+        self.last_pos[tid] = (cur, now)
+
+    def _draw_areas(self, img):
+        h, w = img.shape[:2]
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        for z in self.zones:
+            x1, y1, x2, y2 = (int(z["rect"][0] * w), int(z["rect"][1] * h), int(z["rect"][2] * w), int(z["rect"][3] * h))
+            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 200, 255), 2)
+            cv2.putText(img, z["name"], (x1 + 4, y1 + 18), font, 0.5, (0, 200, 255), 1)
+        for ln in self.lines:
+            a, b = (int(ln["a"][0] * w), int(ln["a"][1] * h)), (int(ln["b"][0] * w), int(ln["b"][1] * h))
+            cv2.line(img, a, b, (255, 200, 0), 2)
+            mid, (dx, dy) = ((a[0] + b[0]) // 2, (a[1] + b[1]) // 2), (b[0] - a[0], b[1] - a[1])
+            n = math.hypot(dx, dy) or 1
+            # la flèche part du côté « entrée » : celui de la normale (-dy, dx), où areas.side() est positif
+            cv2.arrowedLine(img, mid, (int(mid[0] - dy / n * 30), int(mid[1] + dx / n * 30)), (255, 200, 0), 2, tipLength=0.4)
+            cv2.putText(img, ln["name"], (a[0] + 4, a[1] + 18), font, 0.5, (255, 200, 0), 1)
 
     # ── Reconnaissance, logs, galerie ─────────────────────────────────
 
@@ -534,13 +586,14 @@ class Detector:
         self.reload_faces()
         return safe
 
-    def check_and_log(self, full_frame, box, name, details=""):
-        """Historique + photo preuve, avec cooldown par personne."""
+    def check_and_log(self, full_frame, box, name, details="", cooldown=True):
+        """Historique + photo preuve, avec cooldown par personne (par zone pour les entrées de zone ; aucun pour les passages)."""
         now = datetime.datetime.now()
+        key = f"{name}|{details}" if name == ZONE_EVENT else name
         with self.lock:
-            if now.timestamp() - self.last_logged.get(name, 0) < self.log_cooldown:
+            if cooldown and now.timestamp() - self.last_logged.get(key, 0) < self.log_cooldown:
                 return
-            self.last_logged[name] = now.timestamp()
+            self.last_logged[key] = now.timestamp()
         filename = f"{now.strftime('%Y%m%d_%H%M%S')}_{clean_name(name) or 'x'}.jpg"
         crop = self.get_crop(full_frame, box)
         if crop.size > 0:
@@ -555,14 +608,14 @@ class Detector:
                 self.message = f"📝 Log: {name} détecté et enregistré."
         except (OSError, sqlite3.Error) as e:
             log.error("Erreur d'écriture de l'historique: %s", e)
-        if name in NOT_PEOPLE or ALERT_ON_KNOWN or name.lower() in self.watchlist:
-            self.send_alert(name, now)
+        if (name in NOT_PEOPLE and name not in (LINE_IN, LINE_OUT)) or ALERT_ON_KNOWN or name.lower() in self.watchlist:
+            self.send_alert(name, now, details if name == ZONE_EVENT else "")  # un passage n'alerte pas : il se compte
 
     @staticmethod
-    def send_alert(name, when):
+    def send_alert(name, when, details=""):
         if not ALERT_WEBHOOK_URL.startswith(("http://", "https://")):
             return
-        text = f"{name} détecté à {when:%H:%M:%S}"
+        text = f"{name}{f' ({details})' if details else ''} détecté à {when:%H:%M:%S}"
         body = json.dumps({"event": name, "time": when.isoformat(timespec="seconds"),
                            "text": text, "content": text}).encode()  # text = Slack, content = Discord
 

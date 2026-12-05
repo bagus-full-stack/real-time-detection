@@ -34,7 +34,7 @@ def get_detector(cam: str = Query("", max_length=50)) -> Detector:
         raise HTTPException(404, "Caméra inconnue.")
     with _registry_lock:
         if cam not in _detectors:
-            _detectors[cam] = Detector(DATA_DIR)
+            _detectors[cam] = Detector(DATA_DIR, cam)
         return _detectors[cam]
 
 
@@ -73,8 +73,20 @@ class StartRequest(BaseModel):
     consent: bool  # les personnes filmées sont informées et ont consenti
 
 
-class ZoneBody(BaseModel):
-    zone: Optional[list[float]] = None  # [x1, y1, x2, y2] en fractions de l'image ; null = effacer
+class ZoneItem(BaseModel):
+    name: str = Field(min_length=1, max_length=30)
+    rect: list[float] = Field(min_length=4, max_length=4)  # [x1, y1, x2, y2] en fractions de l'image
+
+
+class LineItem(BaseModel):
+    name: str = Field(min_length=1, max_length=30)
+    a: list[float] = Field(min_length=2, max_length=2)  # [x, y] ; le sens « entrée » est à gauche de a -> b
+    b: list[float] = Field(min_length=2, max_length=2)
+
+
+class AreasBody(BaseModel):
+    zones: list[ZoneItem] = Field(default_factory=list, max_length=5)
+    lines: list[LineItem] = Field(default_factory=list, max_length=3)
 
 
 class RetentionBody(BaseModel):
@@ -176,12 +188,13 @@ def camera_frame(request: Request, det: Detector = Depends(get_detector)):
     return Response(det.latest_jpeg, media_type="image/jpeg")
 
 
-@app.put("/zone", dependencies=auth)
-def set_zone(body: ZoneBody, det: Detector = Depends(get_detector)):
-    z = body.zone
-    if z is not None and not (len(z) == 4 and all(0 <= v <= 1 for v in z) and z[0] < z[2] and z[1] < z[3]):
-        raise HTTPException(422, "Zone invalide : [x1, y1, x2, y2] entre 0 et 1, avec x1<x2 et y1<y2.")
-    det.set_zone(z)
+@app.put("/areas", dependencies=auth)
+def set_areas(body: AreasBody, det: Detector = Depends(get_detector)):
+    """Zones nommées et lignes de passage de cette caméra (remplace tout)."""
+    try:
+        det.set_areas([z.model_dump() for z in body.zones], [ln.model_dump() for ln in body.lines])
+    except ValueError as e:
+        raise HTTPException(422, str(e))
     return det.status()
 
 
@@ -297,8 +310,9 @@ _CAPTURE_RE = re.compile(r"\d{8}_\d{6}_[\w \-]+\.jpg")
 
 @app.get("/logs", dependencies=auth)
 def list_logs(limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0),
+              q: str = Query("", max_length=50), date: str = Query("", pattern=r"^(\d{4}-\d{2}-\d{2})?$"),
               det: Detector = Depends(get_detector)):
-    return det.db.list_logs(limit, offset)  # plus récent d'abord
+    return det.db.list_logs(limit, offset, q.strip(), date)  # plus récent d'abord
 
 
 @app.get("/logs/captures/{filename}", dependencies=auth)

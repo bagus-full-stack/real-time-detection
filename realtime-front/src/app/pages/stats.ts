@@ -30,6 +30,17 @@ import { ApiService, Presence, Stats } from '../api.service';
           </tbody>
         </table>
       </section>
+      @if (st.passages.length) {
+        <section class="card">
+          <h3>Passages par jour (lignes de comptage)</h3>
+          <table>
+            <thead><tr><th>Date</th><th>Entrées</th><th>Sorties</th></tr></thead>
+            <tbody>
+              @for (p of st.passages; track p.date) { <tr><td>{{ p.date }}</td><td>{{ p.entrees }}</td><td>{{ p.sorties }}</td></tr> }
+            </tbody>
+          </table>
+        </section>
+      }
       <div class="two">
         <section class="card">
           <h3>Par jour (30 derniers)</h3>

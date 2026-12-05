@@ -46,9 +46,22 @@ class Db:
     def add_log(self, date, heure, nom, details, image):
         self.execute("INSERT INTO logs(date, heure, nom, details, image) VALUES (?,?,?,?,?)", (date, heure, nom, details, image))
 
-    def list_logs(self, limit: int, offset: int) -> dict:
-        rows = self.execute("SELECT date, heure, nom, details, image FROM logs ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset))
-        return {"total": self.execute("SELECT COUNT(*) FROM logs")[0][0], "items": [dict(zip(FIELDS, r)) for r in rows]}
+    def list_logs(self, limit: int, offset: int, q: str = "", date: str = "") -> dict:
+        """q : texte cherché dans le nom ou le détail (nom de zone) ; date : AAAA-MM-JJ.
+        shortcut: LIKE ne gère la casse que pour l'ASCII (« émilie » ne trouve pas « Émilie »)."""
+        cond, args = [], []
+        if q:
+            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            cond.append("(nom LIKE ? ESCAPE '\\' OR details LIKE ? ESCAPE '\\')")
+            args += [like, like]
+        if date:
+            cond.append("date = ?")
+            args.append(date)
+        where = " WHERE " + " AND ".join(cond) if cond else ""
+        rows = self.execute(f"SELECT date, heure, nom, details, image FROM logs{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                            (*args, limit, offset))
+        total = self.execute(f"SELECT COUNT(*) FROM logs{where}", tuple(args))[0][0]
+        return {"total": total, "items": [dict(zip(FIELDS, r)) for r in rows]}
 
     def person_logs(self, name: str) -> list[tuple]:
         return self.execute("SELECT date, heure, nom, details, image FROM logs WHERE nom = ? COLLATE NOCASE ORDER BY id", (name,))

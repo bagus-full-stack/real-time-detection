@@ -1,7 +1,8 @@
 """Statistiques de fréquentation, calculées en SQL sur l'historique."""
 ZONE_EVENT = "Zone (entrée)"
 SPOOF_EVENT = "Usurpation suspectée"  # photo/écran présenté devant la caméra (anti-spoofing DeepFace)
-NOT_PEOPLE = ("Inconnu", ZONE_EVENT, SPOOF_EVENT)  # évènements qui ne sont pas des personnes (présence, stats)
+LINE_IN, LINE_OUT = "Passage (entrée)", "Passage (sortie)"  # traversée d'une ligne de comptage
+NOT_PEOPLE = ("Inconnu", ZONE_EVENT, SPOOF_EVENT, LINE_IN, LINE_OUT)  # évènements qui ne sont pas des personnes (présence, stats)
 
 
 def compute(db) -> dict:
@@ -11,7 +12,12 @@ def compute(db) -> dict:
             by_hour[hour] = n
     days = db.execute("SELECT date, COUNT(*) FROM logs GROUP BY date ORDER BY date DESC LIMIT 30")
     names = db.execute("SELECT nom, COUNT(*) AS n FROM logs GROUP BY nom ORDER BY n DESC LIMIT 10")
-    return {"by_hour": by_hour, "by_day": dict(sorted(days)), "by_name": dict(names), "total": sum(by_hour)}
+    passes = {}
+    for date, nom, n in db.execute("SELECT date, nom, COUNT(*) FROM logs WHERE nom IN (?, ?) GROUP BY date, nom "
+                                   "ORDER BY date DESC LIMIT 60", (LINE_IN, LINE_OUT)):
+        passes.setdefault(date, {"date": date, "entrees": 0, "sorties": 0})["entrees" if nom == LINE_IN else "sorties"] = n
+    return {"by_hour": by_hour, "by_day": dict(sorted(days)), "by_name": dict(names), "total": sum(by_hour),
+            "passages": list(passes.values())}
 
 
 def presence(db, max_rows: int = 500) -> list[dict]:
