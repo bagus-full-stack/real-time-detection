@@ -79,7 +79,9 @@ jobs:
     steps:
       - name: Déclencher le déploiement Coolify
         if: env.COOLIFY_WEBHOOK != ''
-        run: curl --fail --silent --show-error -H "Authorization: Bearer $COOLIFY_TOKEN" "$COOLIFY_WEBHOOK"
+        run: |
+          curl --fail --silent --show-error -H "Authorization: Bearer $COOLIFY_TOKEN" "$COOLIFY_WEBHOOK"
       - name: Déploiement non configuré
         if: env.COOLIFY_WEBHOOK == ''
-        run: echo "::notice::Secret COOLIFY_WEBHOOK absent : tests OK, aucun déploiement lancé."
+        run: |
+          echo "::notice::Secret COOLIFY_WEBHOOK absent, tests OK, aucun deploiement lance."
